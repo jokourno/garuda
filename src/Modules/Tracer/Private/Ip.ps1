@@ -50,13 +50,49 @@ function ip{
         return
     }
 
-    # Baca API key dari Environment Variable (lebih aman daripada hardcode di skrip)
-    $apiKey = $env:ABUSEIPDB_API_KEY
-    if ([string]::IsNullOrWhiteSpace($apiKey)) {
-        Write-Host "[!] ABUSEIPDB_API_KEY belum diatur di Environment Variable." @penStyle
-        Write-Host "    Contoh set sementara: `$env:ABUSEIPDB_API_KEY = '<API_KEY_ANDA>'" @chaStyle
-        return
+    # Cari folder root 'src' yang memuat Support & Runtime
+    $srcRoot = $PSScriptRoot
+    while ($srcRoot -and -not ((Test-Path (Join-Path $srcRoot "Support")) -and (Test-Path (Join-Path $srcRoot "Runtime")))) {
+        $srcRoot = Split-Path -Parent $srcRoot
     }
+
+    $envFilePath  = Join-Path $srcRoot "Support\.env"
+    $setEnvScript = Join-Path $srcRoot "Runtime\SetEnv.ps1"
+    if (Test-Path $setEnvScript) { . $setEnvScript }
+
+    $showAbuseGuide = {
+        Write-Host "    Cara mendapatkan API Key AbuseIPDB:" @chaStyle
+        Write-Host "    1. Daftar atau login di https://www.abuseipdb.com/login" @chaStyle
+        Write-Host "    2. Buka menu Account -> tab API (https://www.abuseipdb.com/account/api)" @chaStyle
+        Write-Host "    3. Klik 'Create Key', beri nama (misal: Garuda), lalu salin API Key yang muncul`n" @chaStyle
+    }
+
+    # 1. Jika Support\.env belum ada -> createEnv via setEnv
+    if (-not (Test-Path $envFilePath)) {
+        Write-Host "[!] File Support\.env belum ditemukan." @penStyle
+        & $showAbuseGuide
+        $null = setEnv -KeyName 'ABUSEIPDB_API_KEY' -EnvPath $envFilePath
+    }
+
+    # 2. Jika Support\.env ada -> muat isinya; jika key kosong -> updateEnv via setEnv
+    if (Test-Path $envFilePath) {
+        foreach ($line in [System.IO.File]::ReadAllLines($envFilePath)) {
+            if ($line -match '^\s*([^#=]+?)\s*=\s*(.*)$') {
+                $k = $matches[1].Trim()
+                $v = ($matches[2].Trim() -replace '^["'']+|["'']+$', '').Trim()
+                [System.Environment]::SetEnvironmentVariable($k, $v, 'Process')
+            }
+        }
+
+        if ([string]::IsNullOrWhiteSpace($env:ABUSEIPDB_API_KEY)) {
+            Write-Host "[!] ABUSEIPDB_API_KEY belum diatur di dalam Support\.env." @penStyle
+            & $showAbuseGuide
+            $null = setEnv -KeyName 'ABUSEIPDB_API_KEY' -EnvPath $envFilePath
+        }
+    }
+
+    $apiKey = $env:ABUSEIPDB_API_KEY
+    if ([string]::IsNullOrWhiteSpace($apiKey)) { return }
 
     # Pemetaan kategori umum AbuseIPDB agar mudah dibaca analis
     $categoryMap = @{
@@ -103,34 +139,48 @@ function ip{
         $client.MaxResponseContentBufferSize = 1MB
 
         try {
-            $uriStr = "https://api.abuseipdb.com/api/v2/check?ipAddress=$([System.Uri]::EscapeDataString($cleanIp))&maxAgeInDays=$MaxAgeInDays&verbose=true"
-            $req = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, $uriStr)
-            $req.Headers.Add("Key", $apiKey.Trim())
-            $req.Headers.Add("Accept", "application/json")
-            $req.Headers.UserAgent.ParseAdd("Garuda-Threat-Observation/1.0")
+            while ($true) {
+                $uriStr = "https://api.abuseipdb.com/api/v2/check?ipAddress=$([System.Uri]::EscapeDataString($cleanIp))&maxAgeInDays=$MaxAgeInDays&verbose=true"
+                $req = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, $uriStr)
+                $req.Headers.Add("Key", $apiKey.Trim())
+                $req.Headers.Add("Accept", "application/json")
+                $req.Headers.UserAgent.ParseAdd("Garuda-Threat-Observation/1.0")
 
-            $resp = $client.SendAsync($req).GetAwaiter().GetResult()
-            try {
-                $body = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
-                if (-not $resp.IsSuccessStatusCode) {
-                    $errMsg = "HTTP $([int]$resp.StatusCode)"
-                    try {
-                        $errJson = $body | ConvertFrom-Json
-                        if ($errJson.errors -and $errJson.errors[0].detail) {
-                            $errMsg = "$errMsg - $($errJson.errors[0].detail)"
+                $resp = $client.SendAsync($req).GetAwaiter().GetResult()
+                try {
+                    $body = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+                    if (-not $resp.IsSuccessStatusCode) {
+                        $statusCode = [int]$resp.StatusCode
+                        $errMsg = "HTTP $statusCode"
+                        try {
+                            $errJson = $body | ConvertFrom-Json
+                            if ($errJson.errors -and $errJson.errors[0].detail) {
+                                $errMsg = "$errMsg - $($errJson.errors[0].detail)"
+                            }
+                        } catch {}
+
+                        Write-Host "[!] Gagal query AbuseIPDB: $(& $sanitizeText $errMsg)" @penStyle
+
+                        if ($statusCode -eq 401) {
+                            & $showAbuseGuide
+                            $isUpdated = setEnv -KeyName 'ABUSEIPDB_API_KEY' -EnvPath $envFilePath
+                            if ($isUpdated -and -not [string]::IsNullOrWhiteSpace($env:ABUSEIPDB_API_KEY)) {
+                                $apiKey = $env:ABUSEIPDB_API_KEY
+                                continue
+                            }
                         }
-                    } catch {}
-                    Write-Host "[!] Gagal query AbuseIPDB: $(& $sanitizeText $errMsg)" @penStyle
-                    return
-                }
+                        return
+                    }
 
-                $parsed = $body | ConvertFrom-Json -ErrorAction Stop
-                $data   = $parsed.data
-                $body | Set-Content -Path $cacheFile -Encoding UTF8 -ErrorAction SilentlyContinue
-            }
-            finally {
-                $resp.Dispose()
-                $req.Dispose()
+                    $parsed = $body | ConvertFrom-Json -ErrorAction Stop
+                    $data   = $parsed.data
+                    $body | Set-Content -Path $cacheFile -Encoding UTF8 -ErrorAction SilentlyContinue
+                    break
+                }
+                finally {
+                    $resp.Dispose()
+                    $req.Dispose()
+                }
             }
         }
         catch {
