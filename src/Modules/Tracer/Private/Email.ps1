@@ -472,6 +472,54 @@ function Get-IntelX {
         [string]$ApiKey = $env:INTELX_API_KEY
     )
 
+    $chaStyle = if ($script:Cha) { $script:Cha } elseif ($global:Cha) { $global:Cha } elseif ($Cha) { $Cha } else { @{} }
+    $penStyle = if ($script:Pen) { $script:Pen } elseif ($global:Pen) { $global:Pen } elseif ($Pen) { $Pen } else { @{} }
+
+    # Cari folder root 'src' yang memuat Support & Runtime
+    $srcRoot = $PSScriptRoot
+    while ($srcRoot -and -not ((Test-Path (Join-Path $srcRoot "Support")) -and (Test-Path (Join-Path $srcRoot "Runtime")))) {
+        $srcRoot = Split-Path -Parent $srcRoot
+    }
+
+    $envFilePath  = Join-Path $srcRoot "Support\.env"
+    $setEnvScript = Join-Path $srcRoot "Runtime\SetEnv.ps1"
+    if (Test-Path $setEnvScript) { . $setEnvScript }
+
+    $showIntelxGuide = {
+        Write-Host "    Cara mendapatkan API Key Intelligence X:" @chaStyle
+        Write-Host "    1. Daftar atau login di https://intelx.io" @chaStyle
+        Write-Host "    2. Buka menu Account -> tab Developer / API (https://intelx.io/account?tab=developer)" @chaStyle
+        Write-Host "    3. Salin API Key Anda`n" @chaStyle
+    }
+
+    # 1. Jika Support\.env belum ada -> createEnv via setEnv
+    if ([string]::IsNullOrWhiteSpace($ApiKey) -and -not (Test-Path $envFilePath)) {
+        Write-Host "    [!] File Support\.env belum ditemukan." @penStyle
+        & $showIntelxGuide
+        $null = setEnv -KeyName 'INTELX_API_KEY' -EnvPath $envFilePath
+        $ApiKey = $env:INTELX_API_KEY
+    }
+
+    # 2. Jika Support\.env ada -> muat isinya; jika INTELX_API_KEY kosong -> updateEnv via setEnv
+    if (Test-Path $envFilePath) {
+        foreach ($line in [System.IO.File]::ReadAllLines($envFilePath)) {
+            if ($line -match '^\s*([^#=]+?)\s*=\s*(.*)$') {
+                $k = $matches[1].Trim()
+                $v = ($matches[2].Trim() -replace '^["'']+|["'']+$', '').Trim()
+                [System.Environment]::SetEnvironmentVariable($k, $v, 'Process')
+            }
+        }
+
+        if ([string]::IsNullOrWhiteSpace($env:INTELX_API_KEY)) {
+            Write-Host "    [!] INTELX_API_KEY belum diatur di dalam Support\.env." @penStyle
+            & $showIntelxGuide
+            $null = setEnv -KeyName 'INTELX_API_KEY' -EnvPath $envFilePath
+        }
+
+        $ApiKey = $env:INTELX_API_KEY
+    }
+
+    # Jika dibatalkan/kosong, kembalikan Skipped agar pemeriksaan [4] dan [5] tetap berjalan
     if ([string]::IsNullOrWhiteSpace($ApiKey)) {
         return [PSCustomObject]@{
             Source   = 'IntelligenceX'
@@ -496,75 +544,90 @@ function Get-IntelX {
         terminate  = @()
     } | ConvertTo-Json -Compress
 
-    try {
-        # Tahap 1: Inisiasi pencarian untuk mendapatkan Search ID
-        $initResponse = Invoke-RestMethod -Uri "$baseUrl/intelligent/search" -Method Post -Headers $headers -Body $searchBody -TimeoutSec 10 -ErrorAction Stop
+    while ($true) {
+        try {
+            # Tahap 1: Inisiasi pencarian untuk mendapatkan Search ID
+            $initResponse = Invoke-RestMethod -Uri "$baseUrl/intelligent/search" -Method Post -Headers $headers -Body $searchBody -TimeoutSec 10 -ErrorAction Stop
 
-        if (-not $initResponse.id) {
+            if (-not $initResponse.id) {
+                return [PSCustomObject]@{
+                    Source   = 'IntelligenceX'
+                    Status   = 'Error'
+                    Count    = 0
+                    Findings = @()
+                    Error    = 'Failed to initialize search ID'
+                }
+            }
+
+            $searchId = $initResponse.id
+            $records = @()
+
+            # Tahap 2: Polling singkat karena IntelX memproses pencarian secara asinkron
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+                Start-Sleep -Milliseconds 1200
+                $resultResponse = Invoke-RestMethod -Uri "$baseUrl/intelligent/search/result?id=$searchId&limit=10" -Method Get -Headers $headers -TimeoutSec 10 -ErrorAction Stop
+
+                if ($resultResponse.records -and $resultResponse.records.Count -gt 0) {
+                    $records = @($resultResponse.records)
+                    break
+                }
+
+                # Status 1 = selesai tanpa hasil, Status 2 = ID tidak valid
+                if ($resultResponse.status -eq 1 -or $resultResponse.status -eq 2) {
+                    break
+                }
+            }
+
+            # Tahap 3: Tutup sesi pencarian (gratis/no limit) agar slot concurrent tetap kosong
+            try {
+                Invoke-RestMethod -Uri "$baseUrl/intelligent/search/terminate?id=$searchId" -Method Get -Headers $headers -TimeoutSec 5 -ErrorAction SilentlyContinue | Out-Null
+            }
+            catch {}
+
+            return [PSCustomObject]@{
+                Source   = 'IntelligenceX'
+                Status   = if ($records.Count -gt 0) { 'Exposed' } else { 'Clean' }
+                Count    = $records.Count
+                Findings = $records
+                Error    = $null
+            }
+        }
+        catch {
+            $statusCode = $null
+            if ($_.Exception.Response) {
+                $statusCode = [int]$_.Exception.Response.StatusCode
+            }
+
+            if ($statusCode -eq 401) {
+                Write-Host "    [!] Gagal query Intelligence X: Invalid API Key (401)" @penStyle
+                if (Get-Command -Name 'setEnv' -ErrorAction SilentlyContinue) {
+                    & $showIntelxGuide
+                    $isUpdated = setEnv -KeyName 'INTELX_API_KEY' -EnvPath $envFilePath
+                    if ($isUpdated -and -not [string]::IsNullOrWhiteSpace($env:INTELX_API_KEY)) {
+                        $ApiKey = $env:INTELX_API_KEY
+                        $headers['x-key'] = $ApiKey.Trim()
+                        continue
+                    }
+                }
+            }
+
+            $errMsg = if ($statusCode -eq 401) {
+                'Invalid API Key (401)'
+            }
+            elseif ($statusCode -eq 402) {
+                'Daily search credit exhausted (402)'
+            }
+            else {
+                $_.Exception.Message
+            }
+
             return [PSCustomObject]@{
                 Source   = 'IntelligenceX'
                 Status   = 'Error'
                 Count    = 0
                 Findings = @()
-                Error    = 'Failed to initialize search ID'
+                Error    = $errMsg
             }
-        }
-
-        $searchId = $initResponse.id
-        $records = @()
-
-        # Tahap 2: Polling singkat karena IntelX memproses pencarian secara asinkron
-        for ($attempt = 1; $attempt -le 3; $attempt++) {
-            Start-Sleep -Milliseconds 1200
-            $resultResponse = Invoke-RestMethod -Uri "$baseUrl/intelligent/search/result?id=$searchId&limit=10" -Method Get -Headers $headers -TimeoutSec 10 -ErrorAction Stop
-
-            if ($resultResponse.records -and $resultResponse.records.Count -gt 0) {
-                $records = @($resultResponse.records)
-                break
-            }
-
-            # Status 1 = selesai tanpa hasil, Status 2 = ID tidak valid
-            if ($resultResponse.status -eq 1 -or $resultResponse.status -eq 2) {
-                break
-            }
-        }
-
-        # Tahap 3: Tutup sesi pencarian (gratis/no limit) agar slot concurrent tetap kosong
-        try {
-            Invoke-RestMethod -Uri "$baseUrl/intelligent/search/terminate?id=$searchId" -Method Get -Headers $headers -TimeoutSec 5 -ErrorAction SilentlyContinue | Out-Null
-        }
-        catch {}
-
-        return [PSCustomObject]@{
-            Source   = 'IntelligenceX'
-            Status   = if ($records.Count -gt 0) { 'Exposed' } else { 'Clean' }
-            Count    = $records.Count
-            Findings = $records
-            Error    = $null
-        }
-    }
-    catch {
-        $statusCode = $null
-        if ($_.Exception.Response) {
-            $statusCode = [int]$_.Exception.Response.StatusCode
-        }
-
-        $errMsg = if ($statusCode -eq 401) {
-            'Invalid API Key (401)'
-        }
-        elseif ($statusCode -eq 402) {
-            'Daily search credit exhausted (402)'
-        }
-        else {
-            $_.Exception.Message
-        }
-
-        return [PSCustomObject]@{
-            Source   = 'IntelligenceX'
-            Status   = 'Error'
-            Count    = 0
-            Findings = @()
-            Error    = $errMsg
         }
     }
 }

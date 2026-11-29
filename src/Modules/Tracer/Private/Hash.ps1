@@ -33,12 +33,49 @@ function hash {
         128 { 'SHA-512' }
     }
 
-    $vtApiKey = $env:VT_API_KEY
-    if ([string]::IsNullOrWhiteSpace($vtApiKey)) {
-        Write-Host "[!] VT_API_KEY belum diatur di Environment Variable." @penStyle
-        Write-Host "    Contoh set sementara: `$env:VT_API_KEY = '<VT_API_KEY_ANDA>'" @chaStyle
-        return
+    # Cari folder root 'src' yang memuat Support & Runtime
+    $srcRoot = $PSScriptRoot
+    while ($srcRoot -and -not ((Test-Path (Join-Path $srcRoot "Support")) -and (Test-Path (Join-Path $srcRoot "Runtime")))) {
+        $srcRoot = Split-Path -Parent $srcRoot
     }
+
+    $envFilePath  = Join-Path $srcRoot "Support\.env"
+    $setEnvScript = Join-Path $srcRoot "Runtime\SetEnv.ps1"
+    if (Test-Path $setEnvScript) { . $setEnvScript }
+
+    $showVtGuide = {
+        Write-Host "    Cara mendapatkan API Key VirusTotal:" @chaStyle
+        Write-Host "    1. Daftar atau login di https://www.virustotal.com" @chaStyle
+        Write-Host "    2. Klik ikon profil di pojok kanan atas -> pilih 'API key' (https://www.virustotal.com/gui/my-apikey)" @chaStyle
+        Write-Host "    3. Salin 'Your API key' yang tertera`n" @chaStyle
+    }
+
+    # 1. Jika Support\.env belum ada -> createEnv via setEnv
+    if (-not (Test-Path $envFilePath)) {
+        Write-Host "[!] File Support\.env belum ditemukan." @penStyle
+        & $showVtGuide
+        $null = setEnv -KeyName 'VT_API_KEY' -EnvPath $envFilePath
+    }
+
+    # 2. Jika Support\.env ada -> muat isinya; jika VT_API_KEY kosong -> updateEnv via setEnv
+    if (Test-Path $envFilePath) {
+        foreach ($line in [System.IO.File]::ReadAllLines($envFilePath)) {
+            if ($line -match '^\s*([^#=]+?)\s*=\s*(.*)$') {
+                $k = $matches[1].Trim()
+                $v = ($matches[2].Trim() -replace '^["'']+|["'']+$', '').Trim()
+                [System.Environment]::SetEnvironmentVariable($k, $v, 'Process')
+            }
+        }
+
+        if ([string]::IsNullOrWhiteSpace($env:VT_API_KEY)) {
+            Write-Host "[!] VT_API_KEY belum diatur di dalam Support\.env." @penStyle
+            & $showVtGuide
+            $null = setEnv -KeyName 'VT_API_KEY' -EnvPath $envFilePath
+        }
+    }
+
+    $vtApiKey = $env:VT_API_KEY
+    if ([string]::IsNullOrWhiteSpace($vtApiKey)) { return }
 
     $summaryRows = [System.Collections.Generic.List[PSCustomObject]]::new()
 
@@ -74,39 +111,53 @@ function hash {
         $vtClient.MaxResponseContentBufferSize = 4MB
 
         try {
-            $vtUriStr = "https://www.virustotal.com/api/v3/files/$([System.Uri]::EscapeDataString($cleanHash))"
-            $vtReq = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, $vtUriStr)
-            $vtReq.Headers.Add("x-apikey", $vtApiKey.Trim())
-            $vtReq.Headers.Add("Accept", "application/json")
-            $vtReq.Headers.UserAgent.ParseAdd("Garuda-Threat-Observation/1.0")
+            while ($true) {
+                $vtUriStr = "https://www.virustotal.com/api/v3/files/$([System.Uri]::EscapeDataString($cleanHash))"
+                $vtReq = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, $vtUriStr)
+                $vtReq.Headers.Add("x-apikey", $vtApiKey.Trim())
+                $vtReq.Headers.Add("Accept", "application/json")
+                $vtReq.Headers.UserAgent.ParseAdd("Garuda-Threat-Observation/1.0")
 
-            $vtResp = $vtClient.SendAsync($vtReq).GetAwaiter().GetResult()
-            try {
-                $vtBody = $vtResp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
-                if ([int]$vtResp.StatusCode -eq 404) {
-                    Write-Host "`n[*] Checking VirusTotal File Intelligence ($hashType | Cache: MISS)..." @chaStyle
-                    Write-Host "    Status           : Not Found in VirusTotal database (belum pernah dianalisis)" @chaStyle
-                    return
-                }
-                elseif (-not $vtResp.IsSuccessStatusCode) {
-                    $vtErrMsg = "HTTP $([int]$vtResp.StatusCode)"
-                    try {
-                        $vtErrJson = $vtBody | ConvertFrom-Json
-                        if ($vtErrJson.error -and $vtErrJson.error.message) {
-                            $vtErrMsg = "$vtErrMsg - $($vtErrJson.error.message)"
+                $vtResp = $vtClient.SendAsync($vtReq).GetAwaiter().GetResult()
+                try {
+                    $vtBody = $vtResp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+                    if ([int]$vtResp.StatusCode -eq 404) {
+                        Write-Host "`n[*] Checking VirusTotal File Intelligence ($hashType | Cache: MISS)..." @chaStyle
+                        Write-Host "    Status           : Not Found in VirusTotal database (belum pernah dianalisis)" @chaStyle
+                        return
+                    }
+                    elseif (-not $vtResp.IsSuccessStatusCode) {
+                        $statusCode = [int]$vtResp.StatusCode
+                        $vtErrMsg = "HTTP $statusCode"
+                        try {
+                            $vtErrJson = $vtBody | ConvertFrom-Json
+                            if ($vtErrJson.error -and $vtErrJson.error.message) {
+                                $vtErrMsg = "$vtErrMsg - $($vtErrJson.error.message)"
+                            }
+                        } catch {}
+
+                        Write-Host "[!] Gagal query VirusTotal: $(& $sanitizeText $vtErrMsg)" @penStyle
+
+                        if ($statusCode -eq 401) {
+                            & $showVtGuide
+                            $isUpdated = setEnv -KeyName 'VT_API_KEY' -EnvPath $envFilePath
+                            if ($isUpdated -and -not [string]::IsNullOrWhiteSpace($env:VT_API_KEY)) {
+                                $vtApiKey = $env:VT_API_KEY
+                                continue
+                            }
                         }
-                    } catch {}
-                    Write-Host "[!] Gagal query VirusTotal: $(& $sanitizeText $vtErrMsg)" @penStyle
-                    return
-                }
+                        return
+                    }
 
-                $vtParsed = $vtBody | ConvertFrom-Json -ErrorAction Stop
-                $vtData   = $vtParsed.data
-                $vtBody | Set-Content -Path $vtCacheFile -Encoding UTF8 -ErrorAction SilentlyContinue
-            }
-            finally {
-                $vtResp.Dispose()
-                $vtReq.Dispose()
+                    $vtParsed = $vtBody | ConvertFrom-Json -ErrorAction Stop
+                    $vtData   = $vtParsed.data
+                    $vtBody | Set-Content -Path $vtCacheFile -Encoding UTF8 -ErrorAction SilentlyContinue
+                    break
+                }
+                finally {
+                    $vtResp.Dispose()
+                    $vtReq.Dispose()
+                }
             }
         }
         catch {
