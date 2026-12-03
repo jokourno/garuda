@@ -10,7 +10,6 @@ function Get-PhoneOsintHints {
 
     $waNumber = $E164 -replace '^\+', ''
 
-    # Kumpulkan variasi penulisan nomor yang umum terindeks di web & dokumen publik
     $variants = [System.Collections.Generic.List[string]]::new()
     if (-not [string]::IsNullOrWhiteSpace($E164)) {
         $variants.Add("`"$E164`"")
@@ -22,7 +21,6 @@ function Get-PhoneOsintHints {
         $variants.Add("`"$Local`"")
     }
 
-    # Variasi dengan tanda hubung & spasi (misal: 0812-3456-7890 dan 0812 3456 7890)
     if ($Local -match '^(0\d{3})(\d{4})(\d+)$') {
         $dashed = "$($Matches[1])-$($Matches[2])-$($Matches[3])"
         $spaced = "$($Matches[1]) $($Matches[2]) $($Matches[3])"

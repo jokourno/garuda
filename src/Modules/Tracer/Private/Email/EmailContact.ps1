@@ -28,7 +28,6 @@ function Get-ContactInfo {
     $localPart  = $parts[0]
     $domain     = $parts[1]
 
-    # 1. Ekstraksi Username & Normalisasi Canonical Address
     $baseUser = ($localPart -split '\+', 2)[0]
     if ($domain -in @('gmail.com', 'googlemail.com')) {
         $cleanUser = $baseUser -replace '\.', ''
@@ -39,7 +38,6 @@ function Get-ContactInfo {
         $canonical = "$baseUser@$domain"
     }
 
-    # 2. Klasifikasi Peran (Personal vs Role-Based)
     $rolePrefixes = @(
         'admin', 'administrator', 'info', 'support', 'help', 'sales',
         'marketing', 'hr', 'hrd', 'contact', 'billing', 'security',
@@ -47,7 +45,6 @@ function Get-ContactInfo {
     )
     $accountRole = if ($cleanUser -in $rolePrefixes) { 'Role-Based' } else { 'Personal' }
 
-    # 3. Klasifikasi Tipe Penyedia Layanan
     $disposableDomains = @(
         'mailinator.com', 'guerrillamail.com', 'tempmail.com', '10minutemail.com',
         'yopmail.com', 'trashmail.com', 'sharklasers.com', 'getnada.com', 'dispostable.com'
@@ -63,7 +60,6 @@ function Get-ContactInfo {
         default { 'Custom / Organizational Domain' }
     }
 
-    # 4. Pengecekan Profil Publik Gravatar (SHA-256 Hash Lookup)
     $gravatarResult = [PSCustomObject]@{
         Found       = $false
         DisplayName = $null
@@ -95,7 +91,6 @@ function Get-ContactInfo {
         $sha256.Dispose()
     }
 
-    # 5. Pengecekan Kunci Publik OpenPGP (HKP Machine-Readable Lookup)
     $pgpResult = [PSCustomObject]@{
         Found   = $false
         UserId  = $null
