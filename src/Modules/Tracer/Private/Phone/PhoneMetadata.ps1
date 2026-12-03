@@ -5,7 +5,6 @@ function Resolve-PhoneMetadata {
         [string]$Number
     )
 
-    # Bersihkan karakter pemisah, spasi, dan karakter invisible (zero-width) hasil copy-paste
     $cleaned   = ($Number -replace '[\s\-\.\(\)\u200B-\u200D\uFEFF]', '').Trim()
     $e164      = $cleaned
     $local     = $cleaned
@@ -15,18 +14,15 @@ function Resolve-PhoneMetadata {
     $isValid   = $false
     $anomalies = [System.Collections.Generic.List[string]]::new()
 
-    # Normalisasi awalan panggilan internasional 00 -> +
     if ($cleaned -match '^00([1-9]\d{6,14})$') {
         $cleaned = "+$($Matches[1])"
     }
 
-    # Normalisasi salah ketik umum +6208... atau 6208... -> +628...
     if ($cleaned -match '^\+?620(8\d{7,11})$') {
         $cleaned = "+62$($Matches[1])"
         $anomalies.Add('Redundant leading zero after +62 country code (auto-normalized)')
     }
 
-    # 1. Nomor Seluler Indonesia (08xx / +628xx / 628xx)
     if ($cleaned -match '^0(8\d{6,12})$') {
         $subNum   = $Matches[1]
         $e164     = "+62$subNum"
@@ -49,7 +45,6 @@ function Resolve-PhoneMetadata {
             $anomalies.Add("Non-standard mobile digit length ($($local.Length) digits; expected 10-13)")
         }
     }
-    # 2. Layanan Bebas Pulsa / Shared Cost / Premium Indonesia (0800 / 0804 / 0809)
     elseif ($cleaned -match '^(?:\+?62|0)(800|804|809)(\d{5,9})$') {
         $svcCode  = $Matches[1]
         $subNum   = $Matches[2]
@@ -64,7 +59,6 @@ function Resolve-PhoneMetadata {
             '809' { 'Premium Rate / Legacy Dial-Up'; break }
         }
     }
-    # 3. Telepon Kabel / PSTN Indonesia (Kode Area 02x - 09x)
     elseif ($cleaned -match '^(?:\+?62|0)([2-79]\d{1,2})(\d{5,8})$') {
         $areaCode = $Matches[1]
         $subNum   = $Matches[2]
@@ -100,7 +94,6 @@ function Resolve-PhoneMetadata {
             default         { "PSTN Regional (0$areaCode)" }
         }
     }
-    # 4. Call Center Resmi / Shortcode Perbankan & Layanan Publik Indonesia
     elseif ($cleaned -match '^(1500\d{3}|140\d{2}|11[02389])$') {
         $e164     = $cleaned
         $local    = $cleaned
@@ -109,7 +102,6 @@ function Resolve-PhoneMetadata {
         $lineType = 'Shortcode / Call Center'
         $isValid  = $true
     }
-    # 5. Nomor Internasional (Format E.164 +<CountryCode><SubscriberNumber>)
     elseif ($cleaned -match '^\+([1-9]\d{6,14})$') {
         $digits   = $Matches[1]
         $e164     = $cleaned
@@ -164,7 +156,6 @@ function Resolve-PhoneMetadata {
         $anomalies.Add('Unrecognized numbering plan or invalid characters')
     }
 
-    # Pemetaan prefix operator seluler Indonesia (berdasarkan format lokal 08xx)
     if ($local -match '^(08\d{2})') {
         $prefix = $Matches[1]
         $operator = switch -Regex ($prefix) {
@@ -179,7 +170,6 @@ function Resolve-PhoneMetadata {
         }
     }
 
-    # Heuristik pola angka sintetis / fiktif pada bagian subscriber
     $numericOnly = $e164 -replace '\D', ''
     if ($numericOnly -match '(\d)\1{5,}') {
         $anomalies.Add('Excessive repeated digits detected (synthetic/vanity pattern)')

@@ -21,15 +21,12 @@ function phone {
 
     $styles = Get-PhoneStyles
 
-    # Tahap 1: Analisis Metadata, Operator/Wilayah, & Heuristik Anomali
     $meta = Resolve-PhoneMetadata -Number $target
     Write-PhoneMetadataReport -Meta $meta -Styles $styles
 
-    # Tahap 2: Generator Passive OSINT Pivots
     $osint = Get-PhoneOsintHints -E164 $meta.E164 -Local $meta.Local
     Write-PhoneOsintReport -Osint $osint -ChaStyle $styles.Cha
 
-    # Tahap 3: Evaluasi Risiko, Narasi Konklusi, & Rekomendasi Mitigasi
     $assessment = Get-PhoneRiskAssessment -Meta $meta
     Write-PhoneAnalysisReport -Assessment $assessment -Styles $styles
 }
