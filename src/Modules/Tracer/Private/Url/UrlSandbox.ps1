@@ -15,7 +15,6 @@ function Initialize-JintEngine {
     }
     else { $null }
 
-    # Telusuri juga hingga folder root 'src' agar DLL di Runtime\ tetap ditemukan dari Private\Url
     $srcRoot = $BaseScriptRoot
     while ($srcRoot -and -not ((Test-Path (Join-Path $srcRoot "Support")) -and (Test-Path (Join-Path $srcRoot "Runtime")))) {
         $srcRoot = Split-Path -Parent $srcRoot
@@ -98,7 +97,6 @@ function New-JsPageSandbox {
     $cts  = [System.Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds(6))
     $opts = [Jint.Options]::new()
 
-    # Pastikan CLR interop nonaktif (Jint 4.x & 3.x)
     if ($null -ne $opts.PSObject.Properties['Interop'] -and $null -ne $opts.Interop) {
         if ($null -ne $opts.Interop.PSObject.Properties['Enabled']) {
             $opts.Interop.Enabled = $false
@@ -108,7 +106,6 @@ function New-JsPageSandbox {
         try { $opts = $opts.AllowClr($false) } catch {}
     }
 
-    # Jint 4.x: Cari extension method publik pada static class di Jint.dll
     $jintAsm   = [Jint.Engine].Assembly
     $jintTypes = try { $jintAsm.GetTypes() } catch [System.Reflection.ReflectionTypeLoadException] { $_.Exception.Types | Where-Object { $null -ne $_ } }
 
@@ -148,7 +145,6 @@ function New-JsPageSandbox {
 
     $engine = [Jint.Engine]::new($opts)
 
-    # Suntikkan pure delegate Action[string] agar tidak bisa direfleksikan/di-Clear() oleh JS
     $captureDelegate = [System.Delegate]::CreateDelegate([System.Action[string]], $captured, "Enqueue")
     $engine.SetValue("__nativeCapture", $captureDelegate) | Out-Null
 

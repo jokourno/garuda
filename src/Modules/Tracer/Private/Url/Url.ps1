@@ -23,10 +23,9 @@ function url {
     $styles           = Get-UrlStyles
     $cha              = $styles.Cha
     $pen              = $styles.Pen
-    $maxResponseBytes = 5 * 1024 * 1024 # Maksimal 5 MB per dokumen/skrip (anti zip-bomb)
+    $maxResponseBytes = 5 * 1024 * 1024
     $regexTimeout     = [TimeSpan]::FromSeconds(2)
 
-    # Validasi awal URL target & pertahanan SSRF
     $initialUri = $null
     if (-not [System.Uri]::TryCreate($target, [System.UriKind]::Absolute, [ref]$initialUri)) {
         Write-Host "[!] Format URL tidak valid: '$target'" @pen
@@ -39,7 +38,6 @@ function url {
         return
     }
 
-    # Muat assembly Jint & Acornima jika tersedia
     $hasJint = Initialize-JintEngine `
         -BaseScriptRoot $PSScriptRoot `
         -InvocationScriptName $MyInvocation.ScriptName `
@@ -53,7 +51,6 @@ function url {
     $jsSandbox     =$null
 
     try {
-        # TAHAP 0: Observasi Cepat Sertifikat TLS (Jika Target HTTPS)
         if ($initialUri.Scheme -eq 'https') {
             Invoke-UrlTlsInspection `
                 -Uri $initialUri `
@@ -62,7 +59,6 @@ function url {
                 -PenStyle $pen
         }
 
-        # TAHAP 1: Pelacakan Rantai Redirect (Redirect Chain)
         $traceResult = Invoke-UrlRedirectTrace `
             -InitialUri $initialUri `
             -Client $client `
@@ -83,7 +79,6 @@ function url {
             return
         }
 
-        # TAHAP 2: Ekstraksi Aset Statis & Antrean Eksekusi Skrip
         $assets = Get-HtmlNetworkAssets `
             -Html $traceResult.Html `
             -FinalUri $traceResult.FinalUri `
@@ -92,7 +87,6 @@ function url {
             -SeenUrls $seenUrls `
             -ChaStyle $cha
 
-        # TAHAP 3: Pemindaian Statis & Runtime JavaScript Terpadu
         if ($hasJint) {$jsSandbox = New-JsPageSandbox -BaseUri $traceResult.FinalUri -PenStyle $pen
             if ($null -eq$jsSandbox) { $hasJint =$false }
         }
@@ -110,7 +104,6 @@ function url {
             -SeenUrls $seenUrls `
             -ChaStyle $cha
 
-        # TAHAP 4: Tampilkan Ringkasan Hasil Deteksi
         Write-UrlDetectionReport -DetectedItems $detectedItems -ChaStyle $cha
     }
     catch {

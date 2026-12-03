@@ -25,15 +25,12 @@ function hash {
 
     $styles = Get-HashStyles
 
-    # 1. Validasi format & deteksi algoritma hash
     $hashInfo = Test-ValidFileHash -Target $target -PenStyle $styles.Pen
     if (-not $hashInfo) { return }
 
-    # 2. Resolusi root 'src' & muat VT_API_KEY dari Support\.env
     $config = Get-HashConfig -ScriptRoot $PSScriptRoot -Styles $styles
     if (-not $config) { return }
 
-    # 3. Ambil data dari cache lokal atau API VirusTotal
     $vtResult = Get-VirusTotalFileReport `
         -Hash $hashInfo.Hash `
         -CacheHours $CacheHours `
@@ -47,7 +44,6 @@ function hash {
         return
     }
 
-    # 4. Analisis statistik deteksi & cetak laporan terminal
     $assessment = Get-VirusTotalHashAssessment -Data $vtResult.Data -CleanHash $hashInfo.Hash
     Write-VirusTotalHashReport `
         -Assessment $assessment `

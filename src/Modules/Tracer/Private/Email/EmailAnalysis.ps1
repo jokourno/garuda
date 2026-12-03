@@ -107,7 +107,6 @@ function Get-EmailRiskAssessment {
         $conclusionParagraph = "Alamat email $CleanEmail ($($Contact.AccountRole) - $($Contact.ProviderType)) ${infraDesc} ${osintText}berada pada tingkat risiko $riskLevel karena $findingsText, $mitigationText"
     }
 
-    # Rekomendasi Mitigasi & Kelayakan Aset
     $recommendations = [System.Collections.Generic.List[string]]::new()
 
     if ($Contact.ProviderType -like 'Public Webmail*' -or $Contact.ProviderType -eq 'Disposable / Burner Email') {

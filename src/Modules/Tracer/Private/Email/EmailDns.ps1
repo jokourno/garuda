@@ -154,7 +154,6 @@ function Get-NetworkConnection {
         }
     }
 
-    # 1. Kueri MX Record
     $mxRecords = @(& $InvokeDnsQuery -QueryName $domain -RecordType 'MX' | Sort-Object Preference)
 
     if ($mxRecords.Count -eq 0) {
@@ -176,7 +175,6 @@ function Get-NetworkConnection {
 
     $primaryMx = $mxRecords[0].NameExchange.TrimEnd('.').ToLower()
 
-    # 2. Sidik Jari Penyedia Mail Hosting berdasarkan Host MX
     $provider = switch -Wildcard ($primaryMx) {
         '*.google.com'              { 'Google Mail / Workspace'; break }
         '*.googlemail.com'          { 'Google Mail / Workspace'; break }
@@ -198,7 +196,7 @@ function Get-NetworkConnection {
         default                     { 'Custom / Self-Hosted Mail Server' }
     }
 
-    # 3. Resolusi IPv4 (A Record) & Reverse DNS (PTR) untuk Primary MX
+
     $primaryMxIp = $null
     $reverseDns  = $null
 
@@ -211,7 +209,6 @@ function Get-NetworkConnection {
         }
     }
 
-    # 4. Audit Keamanan Email: SPF
     $spfStatus = 'Missing'
     $rootTxt   = & $InvokeDnsQuery -QueryName $domain -RecordType 'TXT'
     foreach ($rec in $rootTxt) {
@@ -226,7 +223,6 @@ function Get-NetworkConnection {
         }
     }
 
-    # 5. Audit Keamanan Email: DMARC
     $dmarcStatus = 'Missing'
     $dmarcTxt    = & $InvokeDnsQuery -QueryName "_dmarc.$domain" -RecordType 'TXT'
     foreach ($rec in $dmarcTxt) {
@@ -237,7 +233,6 @@ function Get-NetworkConnection {
         }
     }
 
-    # 6. Audit Enkripsi Transport: MTA-STS
     $mtastsStatus = 'Not configured'
     $mtastsTxt    = & $InvokeDnsQuery -QueryName "_mta-sts.$domain" -RecordType 'TXT'
     foreach ($rec in $mtastsTxt) {
