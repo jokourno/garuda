@@ -1,7 +1,7 @@
 . "$([System.IO.Path]::Combine($PSScriptRoot, 'Private', 'Email.ps1'))"
 . "$([System.IO.Path]::Combine($PSScriptRoot, 'Private', 'Phone.ps1'))"
 . "$([System.IO.Path]::Combine($PSScriptRoot, 'Private', 'Url.ps1'))"
-. "$([System.IO.Path]::Combine($PSScriptRoot, 'Private', 'Ip.ps1'))"
+. "$([System.IO.Path]::Combine($PSScriptRoot, 'Private', 'Ip','Ip.ps1'))"
 . "$([System.IO.Path]::Combine($PSScriptRoot, 'Private', 'Hash.ps1'))"
 
 function tracer {
