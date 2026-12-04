@@ -4,6 +4,7 @@
 . "$([System.IO.Path]::Combine($PSScriptRoot, 'Commands', 'QuickScanCommand.ps1'))"
 . "$([System.IO.Path]::Combine($PSScriptRoot, 'Commands', 'FullScanCommand.ps1'))"
 . "$([System.IO.Path]::Combine($PSScriptRoot, 'Commands', 'TracerCommand.ps1'))"
+. "$([System.IO.Path]::Combine($PSScriptRoot, 'Commands', 'UniterCommand.ps1'))"
 
 . "$([System.IO.Path]::Combine($PSScriptRoot, 'Support', 'Banner.ps1'))"
 . "$([System.IO.Path]::Combine($PSScriptRoot, 'Support', 'Help.ps1'))"
@@ -57,4 +58,8 @@ function tracerEngine {
     )
 
     tracerCommand -entity $entity
+}
+
+function uniterEngine {
+    uniterCommand
 }

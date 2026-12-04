@@ -9,6 +9,7 @@ param(
 	[switch]$quickScan,
 	[switch]$fullScan,
         [switch]$tracer,
+        [switch]$uniter,
 
 	# Port Configuration
 	[int]$pMin = 1,
@@ -33,6 +34,11 @@ if ($tracer) {
     }
 
     tracerEngine -entity $targets
+    return
+}
+
+if ($uniter) {
+    uniterEngine
     return
 }
 
