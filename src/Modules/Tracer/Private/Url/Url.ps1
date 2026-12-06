@@ -4,6 +4,8 @@ $urlHelperFiles = @(
     'UrlSandbox.ps1'
     'UrlTracer.ps1'
     'UrlScriptAnalyzer.ps1'
+    'UrlConfig.ps1'
+    'UrlScanClient.ps1'
 )
 
 foreach ($helperFile in $urlHelperFiles) {
@@ -38,17 +40,20 @@ function url {
         return
     }
 
+    $config = Get-UrlScanConfig -ScriptRoot $PSScriptRoot -Styles $styles
+    if (-not $config) { return }
+
     $hasJint = Initialize-JintEngine `
         -BaseScriptRoot $PSScriptRoot `
         -InvocationScriptName $MyInvocation.ScriptName `
         -PenStyle $pen
 
     $httpContext   = New-UrlHttpClient -MaxResponseBytes $maxResponseBytes
-    $handler       =$httpContext.Handler
-    $client        =$httpContext.Client
+    $handler       = $httpContext.Handler
+    $client        = $httpContext.Client
     $detectedItems = [System.Collections.Generic.List[PSCustomObject]]::new()
     $seenUrls      = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-    $jsSandbox     =$null
+    $jsSandbox     = $null
 
     try {
         if ($initialUri.Scheme -eq 'https') {
@@ -67,11 +72,18 @@ function url {
             -SeenUrls $seenUrls `
             -Styles $styles
 
-        if ($traceResult.Completed) { return }
+        if ($traceResult.Completed) {
+            $uniqueUrls = Get-UniqueDetectedUrls -DetectedItems $detectedItems
+            if ($uniqueUrls.Count -gt 0) {
+                Invoke-UrlScanVerification -Urls $uniqueUrls -Config $config -Styles $styles
+            }
+            return
+        }
 
         if ([string]::IsNullOrWhiteSpace($traceResult.Html)) {
-            if ($detectedItems.Count -gt 0) {
-                Write-UrlDetectionReport -DetectedItems $detectedItems -ChaStyle$cha
+            $uniqueUrls = Get-UniqueDetectedUrls -DetectedItems $detectedItems
+            if ($uniqueUrls.Count -gt 0) {
+                Invoke-UrlScanVerification -Urls $uniqueUrls -Config $config -Styles $styles
             }
             else {
                 Write-Host "Error: Empty or blocked response body from target." @pen
@@ -87,8 +99,9 @@ function url {
             -SeenUrls $seenUrls `
             -ChaStyle $cha
 
-        if ($hasJint) {$jsSandbox = New-JsPageSandbox -BaseUri $traceResult.FinalUri -PenStyle $pen
-            if ($null -eq$jsSandbox) { $hasJint =$false }
+        if ($hasJint) {
+            $jsSandbox = New-JsPageSandbox -BaseUri $traceResult.FinalUri -PenStyle $pen
+            if ($null -eq $jsSandbox) { $hasJint = $false }
         }
 
         Invoke-UrlScriptAnalysis `
@@ -104,7 +117,10 @@ function url {
             -SeenUrls $seenUrls `
             -ChaStyle $cha
 
-        Write-UrlDetectionReport -DetectedItems $detectedItems -ChaStyle $cha
+        $uniqueUrls = Get-UniqueDetectedUrls -DetectedItems $detectedItems
+        if ($uniqueUrls.Count -gt 0) {
+            Invoke-UrlScanVerification -Urls $uniqueUrls -Config $config -Styles $styles
+        }
     }
     catch {
         $rootMsg = Get-UrlRootErrorMessage -Exception $_.Exception
