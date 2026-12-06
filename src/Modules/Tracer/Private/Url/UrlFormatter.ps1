@@ -36,18 +36,25 @@ function Get-UrlRootErrorMessage {
     return $curr.Message
 }
 
-function Write-UrlDetectionReport {
+function Get-UniqueDetectedUrls {
     [CmdletBinding()]
+    [OutputType([string[]])]
     param (
         [Parameter(Mandatory = $true)]
         [AllowEmptyCollection()]
-        [System.Collections.Generic.List[PSCustomObject]]$DetectedItems,
-
-        [hashtable]$ChaStyle = @{}
+        [System.Collections.Generic.List[PSCustomObject]]$DetectedItems
     )
 
-    Write-Host "`n[+] Total Unique Network URLs Detected: $($DetectedItems.Count)" @ChaStyle
-    if ($DetectedItems.Count -gt 0) {
-        $DetectedItems | Format-Table -Property Layer, Type, Initiator, DetectedUrl -AutoSize
+    $uniqueList = [System.Collections.Generic.List[string]]::new()
+    $dedupSet   = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+
+    foreach ($item in $DetectedItems) {
+        if ($null -eq $item -or [string]::IsNullOrWhiteSpace($item.DetectedUrl)) { continue }
+        $clean = ConvertTo-UrlSanitizedText $item.DetectedUrl
+        if ($clean -match '^https?://' -and $dedupSet.Add($clean)) {
+            $uniqueList.Add($clean)
+        }
     }
+
+    return ,$uniqueList.ToArray()
 }
