@@ -120,7 +120,6 @@ function Invoke-UrlRedirectTrace {
                         })
                     }
 
-                    Write-UrlDetectionReport -DetectedItems $DetectedItems -ChaStyle $cha
                     return [PSCustomObject]@{
                         Completed = $true
                         Html      = $null
