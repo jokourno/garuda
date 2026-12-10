@@ -30,7 +30,7 @@ function url {
 
     $initialUri = $null
     if (-not [System.Uri]::TryCreate($target, [System.UriKind]::Absolute, [ref]$initialUri)) {
-        Write-Host "[!] Format URL tidak valid: '$target'" @pen
+        Write-Host "[!] Invalid URL format: '$target'" @pen
         return
     }
 
