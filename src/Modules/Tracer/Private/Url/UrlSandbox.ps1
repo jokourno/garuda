@@ -134,7 +134,7 @@ function New-JsPageSandbox {
     $stmtLimited = & $invokeJintExt ([ref]$opts) 'MaxStatements'     ([int]1000000)
     $ctsBound    = & $invokeJintExt ([ref]$opts) 'CancellationToken' ($cts.Token)
     [void](& $invokeJintExt ([ref]$opts) 'TimeoutInterval' ([TimeSpan]::FromSeconds(6)))
-    [void](& $invokeJintExt ([ref]$opts) 'LimitRecursion'  ([int]64))
+    [void](& $invokeJintExt ([ref]$opts) 'LimitRecursion'  ([int]256))
     [void](& $invokeJintExt ([ref]$opts) 'MaxArraySize'    ([int]100000))
 
     if (-not ($memLimited -and $stmtLimited -and $ctsBound)) {
@@ -356,8 +356,8 @@ function _mockEl(tag, depth) {
         get ownerDocument() { return document; },
         get contentDocument() { return document; },
         get contentWindow() { return window; },
-        get parentNode() { return _sharedParent || el; },
-        get parentElement() { return _sharedParent || el; },
+        get parentNode() { return d < 3 ? _mockEl('div', d + 1) : (d === 3 ? document : null); },
+        get parentElement() { return d < 3 ? _mockEl('div', d + 1) : null; },
         get previousElementSibling() { return canNest ? _mockEl('div', d + 1) : null; },
         get nextElementSibling() { return canNest ? _mockEl('div', d + 1) : null; },
         get firstElementChild() { return canNest ? _mockEl('div', d + 1) : null; },
