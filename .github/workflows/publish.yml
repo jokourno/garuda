@@ -1,0 +1,94 @@
+name: Test and Publish Garuda Module
+
+on:
+  push:
+    branches:
+      - main
+      - staging
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: Lint & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          Install-Module -Name PSScriptAnalyzer -Force -Scope CurrentUser
+          $results = Invoke-ScriptAnalyzer -Path . -Recurse -Severity Error
+          if ($results) {
+            $results | Format-Table -AutoSize
+            throw "Ditemukan error dari PSScriptAnalyzer!"
+          }
+
+      - name: Validate Module Manifest & Import
+        shell: pwsh
+        run: |
+          Test-ModuleManifest -Path ./garuda.psd1 -ErrorAction Stop
+          Import-Module ./garuda.psd1 -Force
+          Get-Command -Module garuda
+
+  publish:
+    name: Publish to PowerShell Gallery
+    needs: test
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify Commit Belongs to main or staging
+        shell: pwsh
+        run: |
+          git fetch origin main staging --depth=1
+          $branches = git branch -r --contains $env:GITHUB_SHA
+          if (-not ($branches -match 'origin/(main|staging)')) {
+            throw "Rilis ditolak! Tag versi hanya boleh dibuat dari commit yang sudah berada di branch 'main' atau 'staging'."
+          }
+
+      - name: Prepare Clean Staging Directory
+        shell: pwsh
+        run: |
+          $stagingDir = Join-Path $env:RUNNER_TEMP "garuda"
+          New-Item -Path $stagingDir -ItemType Directory -Force | Out-Null
+
+          $itemsToCopy = @('garuda.psd1', 'garuda.psm1', 'src', 'LICENSE', 'README.md')
+          foreach ($item in $itemsToCopy) {
+            if (Test-Path $item) {
+              Copy-Item -Path $item -Destination $stagingDir -Recurse -Force
+            }
+          }
+
+      - name: Verify Tag Matches Manifest Version
+        shell: pwsh
+        run: |
+          $stagingDir = Join-Path $env:RUNNER_TEMP "garuda"
+          $tagVersion = $env:GITHUB_REF_NAME -replace '^v', ''
+          $manifest = Test-ModuleManifest -Path (Join-Path $stagingDir "garuda.psd1")
+          if ($manifest.Version.ToString() -ne $tagVersion) {
+            throw "Versi Git tag ($tagVersion) tidak sama dengan ModuleVersion di garuda.psd1 ($($manifest.Version))!"
+          }
+
+      - name: Publish Module to PSGallery
+        shell: pwsh
+        env:
+          PSGALLERY_KEY: ${{ secrets.PSGALLERY_API_KEY }}
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $stagingDir = Join-Path $env:RUNNER_TEMP "garuda"
+          Publish-Module -Path $stagingDir -NuGetApiKey $env:PSGALLERY_KEY -Verbose
