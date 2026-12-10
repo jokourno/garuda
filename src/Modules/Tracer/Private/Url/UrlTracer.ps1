@@ -45,7 +45,7 @@ function Invoke-UrlRedirectTrace {
 
         $response = $null
         try {
-            $response = $Client.GetAsync($hopUri).GetAwaiter().GetResult()
+            $response = $Client.GetAsync($hopUri, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
         }
         catch {
             $rootErr = Get-UrlRootErrorMessage -Exception $_.Exception
@@ -213,7 +213,7 @@ function Get-HtmlNetworkAssets {
         }
     }
 
-    $tagPattern  = '<(?<tag>script|iframe|link|img|source|form|object|embed)\b[^>]*?(?:src|href|action|data)=["''](?<val>[^"'']+)["''][^>]*>'
+    $tagPattern  = '<(?<tag>script|iframe|link|img|source|form|object|embed)\b[^>]*?\b(?:src|href|action|data)\s*=\s*["''](?<val>[^"'']+)["''][^>]*>'
     $htmlMatches = [regex]::Matches($Html, $tagPattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase, $RegexTimeout)
 
     foreach ($m in $htmlMatches) {

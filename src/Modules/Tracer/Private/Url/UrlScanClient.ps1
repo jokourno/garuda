@@ -57,7 +57,11 @@ function Invoke-UrlScanVerification {
     Write-Host "[*] Checking $($Urls.Count) Unique URLs on URLScans.com (Cache: ${CacheHours}h)..." @chaStyle
 
     try {
+        $totalUrls = $Urls.Count
+        $idx       = 0
+
         foreach ($rawUrl in $Urls) {
+            $idx++
             # URL lengkap tetap dipakai untuk cache key, parameter API ?url=, dan detail akhir
             $fullUrl       = ConvertTo-UrlSanitizedText $rawUrl
             $displayDomain = Get-DisplayDomainFromUrl -Url $fullUrl
@@ -73,10 +77,13 @@ function Invoke-UrlScanVerification {
                     try {
                         $cachedObj = (Get-Content -Path $cacheFile -Raw -ErrorAction Stop) | ConvertFrom-Json -ErrorAction Stop
                         $verdictVal = if ($cachedObj.verdict -is [string]) { $cachedObj.verdict } elseif ($cachedObj.verdict.verdict) { [string]$cachedObj.verdict.verdict } else { "UNKNOWN" }
+                        $cleanVerdict = (ConvertTo-UrlSanitizedText $verdictVal).ToUpperInvariant()
+
+                        Write-Host "    [$idx/$totalUrls] [CACHE] $displayDomain -> $cleanVerdict" @chaStyle
 
                         $scanResults.Add([PSCustomObject]@{
                             DetectedUrl = $displayDomain
-                            Verdict     = (ConvertTo-UrlSanitizedText $verdictVal).ToUpperInvariant()
+                            Verdict     = $cleanVerdict
                             FullUrl     = $fullUrl
                         })
                         continue
@@ -86,6 +93,8 @@ function Invoke-UrlScanVerification {
                     }
                 }
             }
+
+            Write-Host "    [$idx/$totalUrls] [SCAN]  $displayDomain" @chaStyle
 
             # 2. Kirim URL lengkap ke GET https://urlscans.com/api/scan?url=...
             $stopQueue = $false
