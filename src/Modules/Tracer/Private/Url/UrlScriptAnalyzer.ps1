@@ -41,7 +41,7 @@ function Invoke-UrlScriptAnalysis {
     Write-Host "[*] Scanning JavaScript Endpoints ($ExternalScriptCount external scripts | $engineStatus)..." @ChaStyle
 
     $jsUrlPattern = 'https?://[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(?:/[^\s"'')\]}<>`]*)?'
-    $noisePattern = '^http://www\.w3\.org/(XML|1999/xlink)'
+    $noisePattern = '^https?://(?:www\.w3\.org/(?:2000/svg|1999/(?:xhtml|xlink)|XML)|schemas\.openxmlformats\.org|purl\.org/dc)/?'
     $allJsErrors  = [System.Collections.Generic.List[string]]::new()
 
     foreach ($item in $ScriptQueue) {

@@ -9,7 +9,7 @@ function Test-ValidEmailAddress {
 
     $trimmed = $Address.Trim().ToLower()
     if ($trimmed -notmatch '^[^@\s]+@[^@\s]+\.[^@\s]+$') {
-        Write-Host "[!] Format alamat email tidak valid: '$Address'" @PenStyle
+        Write-Host "[!] Invalid email address format: '$Address'" @PenStyle
         return $null
     }
 

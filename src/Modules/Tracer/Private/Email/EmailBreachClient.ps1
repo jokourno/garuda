@@ -25,7 +25,7 @@ function Get-IntelX {
             Status   = 'Error'
             Count    = 0
             Findings = @()
-            Error    = "Direktori root 'src' tidak ditemukan"
+            Error    = "The root directory 'src' was not found"
         }
     }
 
@@ -34,14 +34,14 @@ function Get-IntelX {
     if (Test-Path $setEnvScript) { . $setEnvScript }
 
     $showIntelxGuide = {
-        Write-Host "    Cara mendapatkan API Key Intelligence X:" @chaStyle
-        Write-Host "    1. Daftar atau login di https://intelx.io" @chaStyle
-        Write-Host "    2. Buka menu Account -> tab Developer / API (https://intelx.io/account?tab=developer)" @chaStyle
-        Write-Host "    3. Salin API Key Anda`n" @chaStyle
+        Write-Host "    How to obtain an Intelligence X API Key:" @chaStyle
+        Write-Host "    1. Sign up or login at https://intelx.io" @chaStyle
+        Write-Host "    2. Open the Account menu -> tab Developer / API (intelx.io/account?tab=developer)" @chaStyle
+        Write-Host "    3. Copy your API Key`n" @chaStyle
     }
 
     if ([string]::IsNullOrWhiteSpace($ApiKey) -and -not (Test-Path $envFilePath)) {
-        Write-Host "    [!] File Support\.env belum ditemukan." @penStyle
+        Write-Host "    [!] The .env support file has not been found." @penStyle
         & $showIntelxGuide
         $null = setEnv -KeyName 'INTELX_API_KEY' -EnvPath $envFilePath
         $ApiKey = $env:INTELX_API_KEY
@@ -57,7 +57,8 @@ function Get-IntelX {
         }
 
         if ([string]::IsNullOrWhiteSpace($env:INTELX_API_KEY)) {
-            Write-Host "    [!] INTELX_API_KEY belum diatur di dalam Support\.env." @penStyle
+            Write-Host "    
+[!] INTELX_API_KEY has not been set in Support\.env." @penStyle
             & $showIntelxGuide
             $null = setEnv -KeyName 'INTELX_API_KEY' -EnvPath $envFilePath
         }
