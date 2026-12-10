@@ -6,11 +6,11 @@
 @{
     RootModule        = 'garuda.psm1'
 
-    ModuleVersion     = '1.0.0'
+    ModuleVersion     = '1.1.0'
     GUID              = 'd29a73fd-5765-41f7-85b5-293592103012'
     Author            = 'Joko Purnomo'
     Copyright         = '(c) 2026 Joko Purnomo. All rights reserved.'
-    Description       = 'PowerShell-based, multithreaded platform for probing remote hosts. (Optional: Deno runtime for high-performance mode).'
+    Description       = 'PowerShell-based, multithreaded platform for probing remote hosts.'
     PowerShellVersion = '7.0'
     CompatiblePSEditions = @('Core')
 
@@ -21,10 +21,14 @@
 
     PrivateData       = @{
         PSData = @{
-            Tags       = @('Discovery', 'Scanner', 'Reconnaissance', 'Security')
+            Tags       = @('Discovery', 'Scanner', 'Reconnaissance', 'Security', 'Network')
             LicenseUri = 'https://github.com/jokourno12/garuda/blob/main/LICENSE'
             ProjectUri = 'https://github.com/jokourno12/garuda'
-            ReleaseNotes = 'Initial public release of Garuda remote probing platform.'
+            ReleaseNotes = @'
+- Replaced Deno runtime with AWS Labs LLRT for high-performance probing mode.
+- Added tracer probing capabilities.
+- Improved startup latency and cross-platform compatibility.
+'@
         }
     }
 }

@@ -5,58 +5,58 @@ function Test-SafePublicUri {
     )
 
     if ($null -eq $Uri -or -not $Uri.IsAbsoluteUri) {
-        return [PSCustomObject]@{ Safe = $false; Reason = "Format URI tidak valid" }
+        return [PSCustomObject]@{ Safe = $false; Reason = "Invalid URI format" }
     }
     if ($Uri.Scheme -notin 'http', 'https') {
-        return [PSCustomObject]@{ Safe = $false; Reason = "Skema '$($Uri.Scheme)' tidak diizinkan (hanya http/https)" }
+        return [PSCustomObject]@{ Safe = $false; Reason = "Skema '$($Uri.Scheme)' not allowed (only http/https)" }
     }
     if ([string]::IsNullOrWhiteSpace($Uri.DnsSafeHost)) {
-        return [PSCustomObject]@{ Safe = $false; Reason = "Host kosong" }
+        return [PSCustomObject]@{ Safe = $false; Reason = "Empty host" }
     }
 
     try {
         $ips = [System.Net.Dns]::GetHostAddresses($Uri.DnsSafeHost)
         if (-not $ips -or $ips.Count -eq 0) {
-            return [PSCustomObject]@{ Safe = $false; Reason = "DNS tidak menghasilkan alamat IP" }
+            return [PSCustomObject]@{ Safe = $false; Reason = "DNS does not produce an IP address" }
         }
 
         foreach ($rawIp in $ips) {
             $ip = if ($rawIp.IsIPv4MappedToIPv6) { $rawIp.MapToIPv4() } else { $rawIp }
 
             if ([System.Net.IPAddress]::IsLoopback($ip)) {
-                return [PSCustomObject]@{ Safe = $false; Reason = "Mengarah ke Loopback ($ip) - kemungkinan DNS sinkhole/lokal" }
+                return [PSCustomObject]@{ Safe = $false; Reason = "Directing to Loopback ($ip) - possible DNS sinkhole/local" }
             }
 
             $bytes = $ip.GetAddressBytes()
             if ($ip.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
                 if ($bytes[0] -eq 0) {
-                    return [PSCustomObject]@{ Safe = $false; Reason = "Mengarah ke 0.0.0.0/8 ($ip) - domain diblokir/sinkhole DNS" }
+                    return [PSCustomObject]@{ Safe = $false; Reason = "Leading to 0.0.0.0/8 ($ip) - domain blocked/DNS sinkhole" }
                 }
                 if ($bytes[0] -in 10, 127) {
-                    return [PSCustomObject]@{ Safe = $false; Reason = "Mengarah ke IP Privat/Loopback ($ip)" }
+                    return [PSCustomObject]@{ Safe = $false; Reason = "Points to a Private/Loopback IP ($ip)" }
                 }
                 if ($bytes[0] -eq 100 -and $bytes[1] -ge 64 -and $bytes[1] -le 127) {
-                    return [PSCustomObject]@{ Safe = $false; Reason = "Mengarah ke IP CGNAT/Shared ($ip)" }
+                    return [PSCustomObject]@{ Safe = $false; Reason = "Pointing to a CGNAT/Shared IP ($ip)" }
                 }
                 if ($bytes[0] -eq 172 -and $bytes[1] -ge 16 -and $bytes[1] -le 31) {
-                    return [PSCustomObject]@{ Safe = $false; Reason = "Mengarah ke IP Privat ($ip)" }
+                    return [PSCustomObject]@{ Safe = $false; Reason = "Pointing to a Private IP ($ip)" }
                 }
                 if ($bytes[0] -eq 192 -and $bytes[1] -eq 168) {
-                    return [PSCustomObject]@{ Safe = $false; Reason = "Mengarah ke IP Privat ($ip)" }
+                    return [PSCustomObject]@{ Safe = $false; Reason = "Pointing to a Private IP ($ip)" }
                 }
                 if ($bytes[0] -eq 169 -and $bytes[1] -eq 254) {
-                    return [PSCustomObject]@{ Safe = $false; Reason = "Mengarah ke Link-Local/Metadata ($ip)" }
+                    return [PSCustomObject]@{ Safe = $false; Reason = "Pointing to Link-Local/Metadata ($ip)" }
                 }
                 if ($bytes[0] -ge 224) {
-                    return [PSCustomObject]@{ Safe = $false; Reason = "Mengarah ke IP Multicast/Reserved ($ip)" }
+                    return [PSCustomObject]@{ Safe = $false; Reason = "Directing to Multicast/Reserved IP ($ip)" }
                 }
             }
             elseif ($ip.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6) {
                 if ($ip.IsIPv6LinkLocal -or $ip.IsIPv6SiteLocal -or $ip.IsIPv6Multicast) {
-                    return [PSCustomObject]@{ Safe = $false; Reason = "Mengarah ke IPv6 Lokal/Reserved ($ip)" }
+                    return [PSCustomObject]@{ Safe = $false; Reason = "Points to a Local/Reserved IPv6 Address ($ip)" }
                 }
                 if (($bytes[0] -band 0xFE) -eq 0xFC) {
-                    return [PSCustomObject]@{ Safe = $false; Reason = "Mengarah ke IPv6 Unique Local ($ip)" }
+                    return [PSCustomObject]@{ Safe = $false; Reason = "Directing toward IPv6 Unique Local ($ip)" }
                 }
             }
         }
@@ -64,7 +64,7 @@ function Test-SafePublicUri {
     }
     catch {
         $dnsErr = Get-UrlRootErrorMessage -Exception $_.Exception
-        return [PSCustomObject]@{ Safe = $false; Reason = "Gagal resolusi DNS / Domain mati ($dnsErr)" }
+        return [PSCustomObject]@{ Safe = $false; Reason = "DNS resolution failure / Domain inactive ($dnsErr)" }
     }
 }
 
@@ -87,7 +87,7 @@ function Read-SafeHttpResponseString {
             while (($read = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
                 $totalRead += $read
                 if ($totalRead -gt $MaxBytes) {
-                    throw "Ukuran respons melebihi batas aman ($([math]::Round($MaxBytes / 1MB, 1)) MB)."
+                    throw "The response size exceeds the safe limit ($([math]::Round($MaxBytes / 1MB, 1)) MB)."
                 }
                 $ms.Write($buffer, 0, $read)
             }

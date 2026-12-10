@@ -9,7 +9,7 @@ function Test-ValidFileHash {
 
     $cleanHash = $Target.Trim().ToLowerInvariant()
     if ($cleanHash -notmatch '^(?:[a-f0-9]{32}|[a-f0-9]{40}|[a-f0-9]{64}|[a-f0-9]{128})$') {
-        Write-Host "[!] Format hash tidak valid (harus MD5/SHA-1/SHA-256/SHA-512): '$(ConvertTo-HashSanitizedText $Target)'" @PenStyle
+        Write-Host "[!] Invalid hash format (must be MD5/SHA-1/SHA-256/SHA-512): '$(ConvertTo-HashSanitizedText $Target)'" @PenStyle
         return $null
     }
 

@@ -4,10 +4,10 @@ function Show-AbuseIpGuide {
         [hashtable]$ChaStyle = @{}
     )
 
-    Write-Host "    Cara mendapatkan API Key AbuseIPDB:" @ChaStyle
-    Write-Host "    1. Daftar atau login di https://www.abuseipdb.com/login" @ChaStyle
-    Write-Host "    2. Buka menu Account -> tab API (https://www.abuseipdb.com/account/api)" @ChaStyle
-    Write-Host "    3. Klik 'Create Key', beri nama (misal: Garuda), lalu salin API Key yang muncul`n" @ChaStyle
+    Write-Host "    How to get AbuseIPDB API Key:" @ChaStyle
+    Write-Host "    1. Sign Up or login at abuseipdb.com" @ChaStyle
+    Write-Host "    2. Open the Account menu -> API tab (abuseipdb.com/account/api/keys)" @ChaStyle
+    Write-Host "    3. Click 'Create Key', give it a name (eg: Garuda), then copy the API Key that appears`n" @ChaStyle
 }
 
 function Get-AbuseIpConfig {
@@ -22,14 +22,13 @@ function Get-AbuseIpConfig {
     $chaStyle = $Styles.Cha
     $penStyle = $Styles.Pen
 
-    # Telusuri ke atas dari Private\Ip hingga menemukan folder root 'src'
     $srcRoot = if (-not [string]::IsNullOrWhiteSpace($ScriptRoot)) { $ScriptRoot } else { $PWD.Path }
     while ($srcRoot -and -not ((Test-Path (Join-Path $srcRoot "Support")) -and (Test-Path (Join-Path $srcRoot "Runtime")))) {
         $srcRoot = Split-Path -Parent $srcRoot
     }
 
     if ([string]::IsNullOrWhiteSpace($srcRoot)) {
-        Write-Host "[!] Direktori root 'src' (Support & Runtime) tidak ditemukan." @penStyle
+        Write-Host "[!] The root directory 'src' (Support & Runtime) was not found." @penStyle
         return $null
     }
 
@@ -39,14 +38,12 @@ function Get-AbuseIpConfig {
         . $setEnvScript
     }
 
-    # 1. Jika Support\.env belum ada -> createEnv via setEnv
     if (-not (Test-Path $envFilePath)) {
-        Write-Host "[!] File Support\.env belum ditemukan." @penStyle
+        Write-Host "[!] The .env support file has not been found.." @penStyle
         Show-AbuseIpGuide -ChaStyle $chaStyle
         $null = setEnv -KeyName 'ABUSEIPDB_API_KEY' -EnvPath $envFilePath
     }
 
-    # 2. Jika Support\.env ada -> muat isinya; jika key kosong -> updateEnv via setEnv
     if (Test-Path $envFilePath) {
         foreach ($line in [System.IO.File]::ReadAllLines($envFilePath)) {
             if ($line -match '^\s*([^#=]+?)\s*=\s*(.*)$') {
@@ -57,7 +54,7 @@ function Get-AbuseIpConfig {
         }
 
         if ([string]::IsNullOrWhiteSpace($env:ABUSEIPDB_API_KEY)) {
-            Write-Host "[!] ABUSEIPDB_API_KEY belum diatur di dalam Support\.env." @penStyle
+            Write-Host "[!] ABUSEIPDB_API_KEY has not been set in Support\.env." @penStyle
             Show-AbuseIpGuide -ChaStyle $chaStyle
             $null = setEnv -KeyName 'ABUSEIPDB_API_KEY' -EnvPath $envFilePath
         }

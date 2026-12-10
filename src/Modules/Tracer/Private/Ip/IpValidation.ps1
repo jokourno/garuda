@@ -11,7 +11,7 @@ function Test-PublicIpAddress {
     $parsedIp = $null
 
     if (-not [System.Net.IPAddress]::TryParse($trimmedTarget, [ref]$parsedIp)) {
-        Write-Host "[!] Format alamat IP tidak valid: '$(ConvertTo-SanitizedText $Target)'" @PenStyle
+        Write-Host "[!] Invalid IP address format: '$(ConvertTo-SanitizedText $Target)'" @PenStyle
         return $null
     }
 
@@ -22,7 +22,7 @@ function Test-PublicIpAddress {
     if ($parsedIp.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork -and
         $trimmedTarget -notmatch '^\d{1,3}(\.\d{1,3}){3}$' -and
         $trimmedTarget -notmatch '^::ffff:') {
-        Write-Host "[!] Format IPv4 harus lengkap 4 oktet: '$(ConvertTo-SanitizedText $Target)'" @PenStyle
+        Write-Host "[!] The IPv4 format must consist of all 4 octets: '$(ConvertTo-SanitizedText $Target)'" @PenStyle
         return $null
     }
 
@@ -54,7 +54,7 @@ function Test-PublicIpAddress {
 
     $cleanIp = ConvertTo-SanitizedText $parsedIp.ToString()
     if ($isPrivateOrLocal) {
-        Write-Host "[!] Dilewati: Alamat IP '$cleanIp' bukan IP publik yang dapat dicek di AbuseIPDB." @PenStyle
+        Write-Host "[!] Skipped: IP Address '$cleanIp' not a public IP that can be checked on AbuseIPDB." @PenStyle
         return $null
     }
 
