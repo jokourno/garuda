@@ -49,12 +49,12 @@ function Initialize-JintEngine {
             return $true
         }
         catch {
-            Write-Host "[!] Gagal memuat Jint Engine: $($_.Exception.Message)" @PenStyle
+            Write-Host "[!] Failed to load Jint Engine: $($_.Exception.Message)" @PenStyle
             return $false
         }
     }
 
-    Write-Host "[!] Jint.dll / Acornima.dll tidak ditemukan di sub-direktori proyek." @PenStyle
+    Write-Host "[!] Jint.dll / Acornima.dll not found in the project sub-directory." @PenStyle
     return $false
 }
 
@@ -139,7 +139,7 @@ function New-JsPageSandbox {
 
     if (-not ($memLimited -and $stmtLimited -and $ctsBound)) {
         $cts.Dispose()
-        Write-Host "[!] Peringatan Keamanan: Limit Jint gagal (Mem=$memLimited, Stmt=$stmtLimited, Cts=$ctsBound)." @PenStyle
+        Write-Host "[!] Security Warning: Jint limit failed (Mem=$memLimited, Stmt=$stmtLimited, Cts=$ctsBound)." @PenStyle
         return $null
     }
 
@@ -171,7 +171,6 @@ function __capture(v) {
     }
 }
 
-// Polyfill Base64 (atob / btoa) tahan whitespace/obfuscation
 var _b64chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=';
 function atob(input) {
     var str = String(input || '').replace(/[^A-Za-z0-9+/=]/g, '').replace(/=+$/, '');
@@ -191,7 +190,6 @@ function btoa(input) {
     return output;
 }
 
-// Polyfill URL & URLSearchParams (WHATWG)
 function URLSearchParams(init) {
     this._params = [];
     if (typeof init === 'string') {
@@ -486,7 +484,6 @@ window.document = document;
 self.document = document;
 globalThis.document = document;
 
-// Honey-pot jQuery ($) stub untuk tema Blogger/CMS
 function _jqObj() {
     return {
         length: 1,

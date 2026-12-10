@@ -61,13 +61,12 @@ function Get-AbuseIpRiskAssessment {
         }) -join ", "
     }
     elseif ($totalRepVal -gt 0) {
-        "N/A (detail laporan tidak tersedia)"
+        "N/A (report details are not available)"
     }
     else {
         "None recorded"
     }
 
-    # Bangun baris ringkasan & log detail
     $summaryRows = [System.Collections.Generic.List[PSCustomObject]]::new()
     $summaryRows.Add([PSCustomObject]@{
         Source    = 'AbuseIPDB'
@@ -95,7 +94,6 @@ function Get-AbuseIpRiskAssessment {
         }
     }
 
-    # Susun paragraf konklusi dinamis (Matriks Risiko 2 Dimensi)
     $affiliationPart = if (-not [string]::IsNullOrWhiteSpace($ispClean) -and -not [string]::IsNullOrWhiteSpace($usageClean)) {
         "yang terafiliasi dengan $ispClean ($usageClean) "
     }

@@ -40,7 +40,7 @@ function Get-VirusTotalFileReport {
                 }
             }
             catch {
-                # Cache rusak, lanjutkan query API
+                # Cache corrupted, proceed with API query
             }
         }
     }
@@ -76,7 +76,7 @@ function Get-VirusTotalFileReport {
                 }
                 elseif (-not $vtResp.IsSuccessStatusCode) {
                     if ($statusCode -eq 429) {
-                        Write-Host "[!] Kuota API VirusTotal habis (HTTP 429). Tunggu beberapa saat sebelum mencoba lagi." @pen
+                        Write-Host "[!] VirusTotal API quota exhausted (HTTP 429). Please wait a while before trying again." @pen
                         return $null
                     }
 
@@ -88,7 +88,7 @@ function Get-VirusTotalFileReport {
                         }
                     } catch {}
 
-                    Write-Host "[!] Gagal query VirusTotal: $(ConvertTo-HashSanitizedText $vtErrMsg)" @pen
+                    Write-Host "[!] VirusTotal query failed: $(ConvertTo-HashSanitizedText $vtErrMsg)" @pen
 
                     if ($statusCode -eq 401 -and $authAttempt -lt $maxAuthAttempts) {
                         $authAttempt++
@@ -120,7 +120,7 @@ function Get-VirusTotalFileReport {
         }
     }
     catch {
-        Write-Host "[!] Error koneksi VirusTotal: $(ConvertTo-HashSanitizedText $_.Exception.Message)" @pen
+        Write-Host "[!] VirusTotal connection error: $(ConvertTo-HashSanitizedText $_.Exception.Message)" @pen
         return $null
     }
     finally {

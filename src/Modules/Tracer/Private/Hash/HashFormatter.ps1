@@ -34,7 +34,7 @@ function Write-VirusTotalNotFound {
 
     $cha = $Styles.Cha
     Write-Host "`n[*] Checking VirusTotal File Intelligence ($HashType | Cache: MISS)..." @cha
-    Write-Host "    Status           : Not Found in VirusTotal database (belum pernah dianalisis)" @cha
+    Write-Host "    Status           : Not Found in VirusTotal database (has not been analyzed)" @cha
 }
 
 function Write-VirusTotalHashReport {

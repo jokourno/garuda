@@ -42,7 +42,6 @@ function Invoke-UrlScanVerification {
         New-Item -Path $cacheDir -ItemType Directory -Force | Out-Null
     }
 
-    # Client khusus URLScans dengan timeout 45 detik agar live scan tidak terputus
     $scanHandler = [System.Net.Http.HttpClientHandler]::new()
     $scanHandler.UseCookies = $false
     $scanClient = [System.Net.Http.HttpClient]::new($scanHandler)
@@ -62,7 +61,6 @@ function Invoke-UrlScanVerification {
 
         foreach ($rawUrl in $Urls) {
             $idx++
-            # URL lengkap tetap dipakai untuk cache key, parameter API ?url=, dan detail akhir
             $fullUrl       = ConvertTo-UrlSanitizedText $rawUrl
             $displayDomain = Get-DisplayDomainFromUrl -Url $fullUrl
 
@@ -70,7 +68,6 @@ function Invoke-UrlScanVerification {
             $urlHash   = [System.BitConverter]::ToString($hashBytes).Replace('-', '').ToLowerInvariant()
             $cacheFile = Join-Path $cacheDir "$urlHash.json"
 
-            # 1. Cek cache lokal terlebih dahulu
             if (Test-Path $cacheFile) {
                 $fileInfo = Get-Item $cacheFile
                 if ($fileInfo.LastWriteTime -gt (Get-Date).AddHours(-$CacheHours)) {
@@ -89,14 +86,13 @@ function Invoke-UrlScanVerification {
                         continue
                     }
                     catch {
-                        # Cache rusak, lanjutkan query ke API
+                        # Cache corrupted, proceed with query to API
                     }
                 }
             }
 
             Write-Host "    [$idx/$totalUrls] [SCAN]  $displayDomain" @chaStyle
 
-            # 2. Kirim URL lengkap ke GET https://urlscans.com/api/scan?url=...
             $stopQueue = $false
             while ($true) {
                 $endpointUri = "https://urlscans.com/api/scan?url=$([System.Uri]::EscapeDataString($fullUrl))"
@@ -127,7 +123,7 @@ function Invoke-UrlScanVerification {
                         }
                         elseif ($statusCode -eq 401 -and $authAttempt -lt $maxAuthRetry) {
                             $authAttempt++
-                            Write-Host "[!] API Key URLScans tidak valid (HTTP 401)." @penStyle
+                            Write-Host "[!] The URLScans API key is invalid (HTTP 401)." @penStyle
                             Show-UrlScansGuide -ChaStyle $chaStyle
                             $isUpdated = setEnv -KeyName 'URLSCANS_API_KEY' -EnvPath $Config.EnvFilePath
                             if ($isUpdated -and -not [string]::IsNullOrWhiteSpace($env:URLSCANS_API_KEY)) {
@@ -138,7 +134,7 @@ function Invoke-UrlScanVerification {
                             break
                         }
                         elseif ($statusCode -eq 429) {
-                            Write-Host "[!] Rate limit atau kuota URLScans tercapai (HTTP 429). Menghentikan antrean." @penStyle
+                            Write-Host "[!] URLScan rate limit or quota reached (HTTP 429). Stopping the queue." @penStyle
                             $scanResults.Add([PSCustomObject]@{
                                 DetectedUrl = $displayDomain
                                 Verdict     = "RATE_LIMITED"
@@ -192,7 +188,6 @@ function Invoke-UrlScanVerification {
         Write-Host "`n[+] Total Unique Network URLs Detected: $($scanResults.Count) (Malicious: $maliciousCount | Suspicious: $suspiciousCount | Safe: $safeCount)" @summaryStyle
         $scanResults | Format-Table -Property DetectedUrl, Verdict -AutoSize | Out-Host
 
-        # Tampilkan detail URL lengkap di akhir khusus untuk verdict selain SAFE
         $nonSafeItems = @($scanResults | Where-Object { $_.Verdict -ne 'SAFE' })
         if ($nonSafeItems.Count -gt 0) {
             Write-Host "[!] Detail URL Non-Safe ($($nonSafeItems.Count)):" @penStyle

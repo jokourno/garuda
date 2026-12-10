@@ -23,7 +23,6 @@ function Get-AbuseIpReportData {
     $penStyle = $Styles.Pen
     $apiKey   = $Config.ApiKey
 
-    # Cek cache lokal
     $cacheDir = Join-Path ([System.IO.Path]::GetTempPath()) "garuda_abuseipdb_cache"
     if (-not (Test-Path $cacheDir)) {
         New-Item -Path $cacheDir -ItemType Directory -Force | Out-Null
@@ -44,12 +43,11 @@ function Get-AbuseIpReportData {
                 }
             }
             catch {
-                # Cache rusak, lanjutkan ke API
+                # Cache corrupted, proceed to API
             }
         }
     }
 
-    # Query API AbuseIPDB
     $handler = [System.Net.Http.HttpClientHandler]::new()
     $handler.UseCookies = $false
     $client = [System.Net.Http.HttpClient]::new($handler)

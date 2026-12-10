@@ -4,10 +4,10 @@ function Show-UrlScansGuide {
         [hashtable]$ChaStyle = @{}
     )
 
-    Write-Host "    Cara mendapatkan API Key URLScans:" @ChaStyle
-    Write-Host "    1. Daftar atau login di https://urlscans.com" @ChaStyle
-    Write-Host "    2. Buka halaman Dashboard / API Keys di akun Anda" @ChaStyle
-    Write-Host "    3. Buat API Key baru, lalu salin key tersebut`n" @ChaStyle
+    Write-Host "    How to obtain a URLScans API Key:" @ChaStyle
+    Write-Host "    1. Sign Up or login at urlscans.com" @ChaStyle
+    Write-Host "    2. Go to the API tab" @ChaStyle
+    Write-Host "    3. Create a new API Key, then copy the key`n" @ChaStyle
 }
 
 function Get-UrlScanConfig {
@@ -28,7 +28,7 @@ function Get-UrlScanConfig {
     }
 
     if ([string]::IsNullOrWhiteSpace($srcRoot)) {
-        Write-Host "[!] Direktori root 'src' (Support & Runtime) tidak ditemukan." @penStyle
+        Write-Host "[!] The root directory 'src' (Support & Runtime) was not found." @penStyle
         return $null
     }
 
@@ -39,7 +39,7 @@ function Get-UrlScanConfig {
     }
 
     if (-not (Test-Path $envFilePath)) {
-        Write-Host "[!] File Support\.env belum ditemukan." @penStyle
+        Write-Host "[!] The .env support file has not been found." @penStyle
         Show-UrlScansGuide -ChaStyle $chaStyle
         $null = setEnv -KeyName 'URLSCANS_API_KEY' -EnvPath $envFilePath
     }
@@ -54,7 +54,7 @@ function Get-UrlScanConfig {
         }
 
         if ([string]::IsNullOrWhiteSpace($env:URLSCANS_API_KEY)) {
-            Write-Host "[!] URLSCANS_API_KEY belum diatur di dalam Support\.env." @penStyle
+            Write-Host "[!] URLSCANS_API_KEY has not been set in Support\.env." @penStyle
             Show-UrlScansGuide -ChaStyle $chaStyle
             $null = setEnv -KeyName 'URLSCANS_API_KEY' -EnvPath $envFilePath
         }
