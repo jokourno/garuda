@@ -4,10 +4,10 @@ function Show-VirusTotalGuide {
         [hashtable]$ChaStyle = @{}
     )
 
-    Write-Host "    Cara mendapatkan API Key VirusTotal:" @ChaStyle
-    Write-Host "    1. Daftar atau login di https://www.virustotal.com" @ChaStyle
-    Write-Host "    2. Klik ikon profil di pojok kanan atas -> pilih 'API key' (https://www.virustotal.com/gui/my-apikey)" @ChaStyle
-    Write-Host "    3. Salin 'Your API key' yang tertera`n" @ChaStyle
+    Write-Host "    How to obtain a VirusTotal API Key:" @ChaStyle
+    Write-Host "    1. Sign up or Sign in at virustotal.com" @ChaStyle
+    Write-Host "    2. Click the profile icon in the top-right corner -> select 'API key' (virustotal.com/gui/user/<username>/apikey)" @ChaStyle
+    Write-Host "    3. Copy the 'Your API key' listed`n" @ChaStyle
 }
 
 function Get-HashConfig {
@@ -28,7 +28,7 @@ function Get-HashConfig {
     }
 
     if ([string]::IsNullOrWhiteSpace($srcRoot)) {
-        Write-Host "[!] Direktori root 'src' (Support & Runtime) tidak ditemukan." @pen
+        Write-Host "[!] The root directory 'src' (Support & Runtime) was not found." @pen
         return $null
     }
 
@@ -39,7 +39,7 @@ function Get-HashConfig {
     }
 
     if (-not (Test-Path $envFilePath)) {
-        Write-Host "[!] File Support\.env belum ditemukan." @pen
+        Write-Host "[!] The .env support file has not been found." @pen
         Show-VirusTotalGuide -ChaStyle $cha
         $null = setEnv -KeyName 'VT_API_KEY' -EnvPath $envFilePath
     }
@@ -54,7 +54,7 @@ function Get-HashConfig {
         }
 
         if ([string]::IsNullOrWhiteSpace($env:VT_API_KEY)) {
-            Write-Host "[!] VT_API_KEY belum diatur di dalam Support\.env." @pen
+            Write-Host "[!] VT_API_KEY has not been set in Support\.env." @pen
             Show-VirusTotalGuide -ChaStyle $cha
             $null = setEnv -KeyName 'VT_API_KEY' -EnvPath $envFilePath
         }
