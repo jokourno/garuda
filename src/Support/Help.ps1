@@ -4,31 +4,39 @@ function helpSupport {
 =======================================
            GARUDA HELP MENU
 =======================================
+Usage: garuda -help
 
-[ COMMAND USAGE EXAMPLES ]
+[ 1. DISCOVER (Host Discovery) ]
+   ├── Subnet discovery:
+   │   garuda -targets "10.0.0.0/24" -discover
+   ├── Single host/domain:
+   │   garuda -targets "example.com" -discover
+   └── Multiple targets:
+       garuda -targets "example.com", "8.8.8.8" -discover
 
-1. Display this help menu:
-   garuda -help
+[ 2. SCANNER (Port Scanning) ]
+   ├── Quick scan (default ports):
+   │   garuda -targets "example.com" -quickScan
+   ├── Full scan (ports 1 - 65535):
+   │   garuda -targets "example.com" -fullScan
+   ├── Custom port range:
+   │   garuda -targets "example.com" -fullScan -pMin 100 -pMax 1000
+   ├── Specific ports:
+   │   garuda -targets "example.com" -fullScan -ports "80", "443", "8080"
+   └── Combined (range + specific ports):
+       garuda -targets "example.com" -fullScan -pMin 1000 -pMax 2000 -ports "80", "443"
 
-2. Perform Discovery (without port scanning):
-   garuda -targets "10.0.0.0/24" -discover
-   garuda -targets "example.com" -discover
-   garuda -targets "example.com", "8.8.8.8" -discover
-
-3. Perform Quick Scan (using default ports):
-   garuda -targets "example.com" -quickScan
-
-4. Perform Full Scan (Ports 1 - 65535):
-   garuda -targets "example.com" -fullScan
-
-5. Perform Scan with Custom Port Range (e.g., ports 100 to 1000):
-   garuda -targets "example.com" -fullScan -pMin 100 -pMax 1000
-
-6. Perform Scan with Specific Ports:
-   garuda -targets "example.com" -fullScan -ports "80", "443", "8080"
-
-7. Perform Combined Scan (Custom Range and Specific Ports):
-   garuda -targets "example.com" -fullScan -pMin 1000 -pMax 2000 -ports "80", "443"
+[ 3. TRACER (Single-Target OSINT / IOC Lookup) ]
+   ├── Trace Email:
+   │   garuda -tracer "user@example.com"
+   ├── Trace Hash (MD5 / SHA1 / SHA256):
+   │   garuda -tracer "44d88612fea8a8f36de82e1278abb02f"
+   ├── Trace IP Address:
+   │   garuda -tracer "76.80.39.76"
+   ├── Trace Phone Number:
+   │   garuda -tracer "+6281234567890"
+   └── Trace URL:
+       garuda -tracer "https://example.com/login"
 
 =======================================
 "@
