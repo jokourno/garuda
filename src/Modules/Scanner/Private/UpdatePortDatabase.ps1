@@ -4,8 +4,8 @@ function updatePortDatabase {
     
     $needsUpdate = $true
 
-    if (Test-Path -Path $PortListPath -PathType Leaf) {
-        $fileInfo = Get-Item -Path $PortListPath
+    if (Test-Path -LiteralPath $PortListPath -PathType Leaf) {
+        $fileInfo = Get-Item -LiteralPath $PortListPath
         
         if ($fileInfo.LastWriteTime -gt (Get-Date).AddDays(-28)) {
             Write-Verbose -Message "Read ports.txt and fill hash table..."
@@ -19,7 +19,7 @@ function updatePortDatabase {
     }
 
     if ($needsUpdate) {
-        $modulePath = [System.IO.Path]::Combine($PSScriptRoot, '..\..', 'PortDatabase.psm1')
+        $modulePath = [System.IO.Path]::Combine($PSScriptRoot, '..', '..', '..', 'Support', 'PortDatabase.psm1')
 
         if (-not (Get-Module -Name PortDatabase)) {
             Import-Module $modulePath -Force -ErrorAction Stop
@@ -28,7 +28,7 @@ function updatePortDatabase {
         getWebPorts
         getVersion
 
-        if (-not (Test-Path -Path $PortListPath -PathType Leaf)) {
+        if (-not (Test-Path -LiteralPath $PortListPath -PathType Leaf)) {
             throw "Critical: getWebPorts failed to create or update ports.txt at $PortListPath"
         }
 
