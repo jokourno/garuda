@@ -11,8 +11,10 @@ function createEnv {
         [string]$Value
     )
 
-    $parentDir = Split-Path -Parent $Path
-    if (-not (Test-Path -LiteralPath $parentDir)) {
+    $resolvedPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    $parentDir    = Split-Path -Parent $resolvedPath
+
+    if (-not [string]::IsNullOrWhiteSpace($parentDir) -and -not (Test-Path -LiteralPath $parentDir)) {
         New-Item -Path $parentDir -ItemType Directory -Force | Out-Null
     }
 
@@ -21,7 +23,14 @@ function createEnv {
         "# Garuda Security Observation Tool - Environment Configuration",
         "$Key=$Value"
     )
-    [System.IO.File]::WriteAllLines($Path, $initialLines, $utf8NoBom)
+    [System.IO.File]::WriteAllLines($resolvedPath, $initialLines, $utf8NoBom)
+
+    if (-not $IsWindows -and ('System.IO.UnixFileMode' -as [type])) {
+        [System.IO.File]::SetUnixFileMode(
+            $resolvedPath,
+            ([System.IO.UnixFileMode]::UserRead -bor [System.IO.UnixFileMode]::UserWrite)
+        )
+    }
 }
 
 function updateEnv {
@@ -37,8 +46,9 @@ function updateEnv {
         [string]$Value
     )
 
-    $existingLines = [System.IO.File]::ReadAllLines($Path)
-    $updatedLines  = [System.Collections.Generic.List[string]]::new()
+    $resolvedPath  = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    $existingLines = [System.IO.File]::ReadAllLines($resolvedPath)
+    $updatedLines  = [System.Collections.Generic.List[string]]::new($existingLines.Count + 1)
     $keyPattern    = "^\s*$([regex]::Escape($Key))\s*="
     $isReplaced    = $false
 
@@ -59,7 +69,25 @@ function updateEnv {
     }
 
     $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
-    [System.IO.File]::WriteAllLines($Path, [string[]]$updatedLines.ToArray(), $utf8NoBom)
+    $tempPath  = "$resolvedPath.tmp"
+
+    try {
+        [System.IO.File]::WriteAllLines($tempPath, [string[]]$updatedLines.ToArray(), $utf8NoBom)
+
+        if (-not $IsWindows -and ('System.IO.UnixFileMode' -as [type])) {
+            [System.IO.File]::SetUnixFileMode(
+                $tempPath,
+                ([System.IO.UnixFileMode]::UserRead -bor [System.IO.UnixFileMode]::UserWrite)
+            )
+        }
+
+        [System.IO.File]::Move($tempPath, $resolvedPath, $true)
+    }
+    finally {
+        if (Test-Path -LiteralPath $tempPath) {
+            Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 function setEnv {
@@ -77,14 +105,15 @@ function setEnv {
 
     if ([string]::IsNullOrWhiteSpace($EnvPath)) {
         $srcDir  = Split-Path -Parent $PSScriptRoot
-        $EnvPath = Join-Path $srcDir "Support\.env"
+        $EnvPath = Join-Path $srcDir "Support" ".env"
     }
 
+    $displayPath = Join-Path "Support" ".env"
     $isEnvExists = Test-Path -LiteralPath $EnvPath
-    $actionLabel = if ($isEnvExists) { "Memperbarui" } else { "Membuat" }
+    $actionLabel = if ($isEnvExists) { "Updating" } else { "Creating" }
 
-    Write-Host "[*] $actionLabel konfigurasi $KeyName pada Support\.env" @chaStyle
-    $rawInput = Read-Host "    Paste API Key Anda di sini (kosongkan lalu Enter untuk batal)"
+    Write-Host "[*] $actionLabel configuration $KeyName in $displayPath" @chaStyle
+    $rawInput = Read-Host "    Paste your API Key here (leave blank and press Enter to cancel)"
 
     $cleanValue = if ([string]::IsNullOrEmpty($rawInput)) {
         ""
@@ -94,25 +123,25 @@ function setEnv {
     }
 
     if ([string]::IsNullOrWhiteSpace($cleanValue)) {
-        Write-Host "[!] Input kosong. Penulisan ke Support\.env dibatalkan." @penStyle
+        Write-Host "[!] Empty input. Writing to $displayPath has been cancelled." @penStyle
         return $false
     }
 
     try {
         if ($isEnvExists) {
             updateEnv -Path $EnvPath -Key $KeyName -Value $cleanValue
-            Write-Host "[+] Berhasil memperbarui $KeyName di Support\.env." @chaStyle
+            Write-Host "[+] Successfully updated $KeyName in $displayPath." @chaStyle
         }
         else {
             createEnv -Path $EnvPath -Key $KeyName -Value $cleanValue
-            Write-Host "[+] Berhasil membuat Support\.env dan menyimpan $KeyName." @chaStyle
+            Write-Host "[+] Successfully created $displayPath and saved $KeyName." @chaStyle
         }
 
         [System.Environment]::SetEnvironmentVariable($KeyName, $cleanValue, 'Process')
         return $true
     }
     catch {
-        Write-Host "[!] Gagal menyimpan konfigurasi .env: $($_.Exception.Message)" @penStyle
+        Write-Host "[!] Failed to save configuration .env: $($_.Exception.Message)" @penStyle
         return $false
     }
 }
