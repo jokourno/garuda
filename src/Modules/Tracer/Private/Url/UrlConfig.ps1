@@ -10,6 +10,18 @@ function Show-UrlScansGuide {
     Write-Host "    3. Create a new API Key, then copy the key`n" @ChaStyle
 }
 
+function Show-VirusTotalGuide {
+    [CmdletBinding()]
+    param (
+        [hashtable]$ChaStyle = @{}
+    )
+
+    Write-Host "    How to obtain a VirusTotal API Key:" @ChaStyle
+    Write-Host "    1. Sign up or Sign in at virustotal.com" @ChaStyle
+    Write-Host "    2. Click the profile icon in the top-right corner -> select 'API key' (virustotal.com/gui/user/<username>/apikey)" @ChaStyle
+    Write-Host "    3. Copy the 'Your API key' listed`n" @ChaStyle
+}
+
 function Get-UrlScanConfig {
     [CmdletBinding()]
     param (
@@ -67,6 +79,7 @@ function Get-UrlScanConfig {
 
     return @{
         ApiKey      = $apiKey
+        VtApiKey    = $env:VT_API_KEY
         EnvFilePath = $envFilePath
     }
 }
