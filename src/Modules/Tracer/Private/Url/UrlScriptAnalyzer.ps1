@@ -44,24 +44,56 @@ function Invoke-UrlScriptAnalysis {
     $noisePattern = '^https?://(?:www\.w3\.org/(?:2000/svg|1999/(?:xhtml|xlink)|XML)|schemas\.openxmlformats\.org|purl\.org/dc)/?'
     $allJsErrors  = [System.Collections.Generic.List[string]]::new()
 
+    $extractStaticJsUrls = {
+        param([string]$Code, [string]$Initiator)
+        if ([string]::IsNullOrWhiteSpace($Code)) { return }
+        try {
+            $jsMatches = [regex]::Matches($Code, $jsUrlPattern, [System.Text.RegularExpressions.RegexOptions]::None, $RegexTimeout)
+            foreach ($jm in $jsMatches) {
+                $foundEndpoint = ConvertTo-UrlSanitizedText ($jm.Value.TrimEnd('.', ',', ';'))
+                if ($foundEndpoint -match $noisePattern) { continue }
+
+                $checkUri = $null
+                if ([System.Uri]::TryCreate($foundEndpoint, [System.UriKind]::Absolute, [ref]$checkUri)) {
+                    if ($SeenUrls.Add("JS|$foundEndpoint")) {
+                        $DetectedItems.Add([PSCustomObject]@{
+                            Layer       = 'JS-Scan'
+                            Type        = 'Endpoint'
+                            Initiator   = $Initiator
+                            DetectedUrl = $foundEndpoint
+                        })
+                    }
+                }
+            }
+        }
+        catch [System.Text.RegularExpressions.RegexMatchTimeoutException] {
+            $allJsErrors.Add("[$Initiator] Regex timeout during static JS scan")
+        }
+    }
+
     foreach ($item in $ScriptQueue) {
         if ($item.Kind -eq 'Inline') {
-            if ($HasJint) {
-                $escInner = ConvertTo-JsEscapedString $item.InnerCode
+            $innerCode = if ($null -eq $item.InnerCode) { '' } else { [string]$item.InnerCode }
+
+            if ($HasJint -and $null -ne $JsSandbox) {
                 try {
                     Reset-JintConstraints -Engine $JsSandbox.Engine
-                    $JsSandbox.Engine.Execute("__setCurrentScript('', '$escInner');") | Out-Null
-                    $JsSandbox.Engine.Execute($item.InnerCode) | Out-Null
+                    [void]$JsSandbox.Engine.Invoke($JsSandbox.SetCurrentScript, [object[]]@('', $innerCode))
+                    [void]$JsSandbox.Engine.Execute($innerCode)
                 }
                 catch {
                     $allJsErrors.Add("[inline] $(ConvertTo-UrlSanitizedText $_.Exception.Message)")
                 }
             }
+
+            & $extractStaticJsUrls $innerCode '[inline]'
         }
         elseif ($item.Kind -eq 'External') {
             $jsUrl       = $item.Url
             $jsUriObj    = [System.Uri]$jsUrl
-            $jsInitiator = ConvertTo-UrlSanitizedText $jsUriObj.Segments[-1]
+            $rawSeg      = if ($jsUriObj.Segments.Count -gt 0) { $jsUriObj.Segments[-1] } else { $jsUriObj.Host }
+            $jsInitiator = ConvertTo-UrlSanitizedText $rawSeg
+            $innerCode   = if ($null -eq $item.InnerCode) { '' } else { [string]$item.InnerCode }
 
             $jsCheck = Test-SafePublicUri -Uri $jsUriObj
             if (-not $jsCheck.Safe) {
@@ -69,62 +101,43 @@ function Invoke-UrlScriptAnalysis {
                 continue
             }
 
+            $jsResp = $null
             try {
-                $jsResp = $Client.GetAsync($jsUriObj).GetAwaiter().GetResult()
-                try {
-                    if (-not $jsResp.IsSuccessStatusCode) {
-                        $allJsErrors.Add("[$jsInitiator] HTTP $([int]$jsResp.StatusCode)")
-                        continue
-                    }
-                    $jsContent = Read-SafeHttpResponseString -Response $jsResp -MaxBytes $MaxResponseBytes
+                $jsResp = $Client.GetAsync($jsUriObj, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+                if (-not $jsResp.IsSuccessStatusCode) {
+                    $allJsErrors.Add("[$jsInitiator] HTTP $([int]$jsResp.StatusCode)")
+                    continue
                 }
-                finally {
-                    $jsResp.Dispose()
-                }
+                $jsContent = Read-SafeHttpResponseString -Response $jsResp -MaxBytes $MaxResponseBytes
 
-                if ($HasJint -and -not [string]::IsNullOrWhiteSpace($jsContent)) {
-                    $escSrc   = ConvertTo-JsEscapedString $jsUrl
-                    $escInner = ConvertTo-JsEscapedString $item.InnerCode
+                if ($HasJint -and $null -ne $JsSandbox -and -not [string]::IsNullOrWhiteSpace($jsContent)) {
                     try {
                         Reset-JintConstraints -Engine $JsSandbox.Engine
-                        $JsSandbox.Engine.Execute("__setCurrentScript('$escSrc', '$escInner');") | Out-Null
-                        $JsSandbox.Engine.Execute($jsContent) | Out-Null
+                        [void]$JsSandbox.Engine.Invoke($JsSandbox.SetCurrentScript, [object[]]@([string]$jsUrl, $innerCode))
+                        [void]$JsSandbox.Engine.Execute($jsContent)
                     }
                     catch {
                         $allJsErrors.Add("[$jsInitiator] $(ConvertTo-UrlSanitizedText $_.Exception.Message)")
                     }
                 }
 
-                $jsMatches = [regex]::Matches($jsContent, $jsUrlPattern, [System.Text.RegularExpressions.RegexOptions]::None, $RegexTimeout)
-                foreach ($jm in $jsMatches) {
-                    $foundEndpoint = ConvertTo-UrlSanitizedText ($jm.Value.TrimEnd('.', ',', ';'))
-                    if ($foundEndpoint -match $noisePattern) { continue }
-
-                    $checkUri = $null
-                    if ([System.Uri]::TryCreate($foundEndpoint, [System.UriKind]::Absolute, [ref]$checkUri)) {
-                        if ($SeenUrls.Add("JS|$foundEndpoint")) {
-                            $DetectedItems.Add([PSCustomObject]@{
-                                Layer       = 'JS-Scan'
-                                Type        = 'Endpoint'
-                                Initiator   = $jsInitiator
-                                DetectedUrl = $foundEndpoint
-                            })
-                        }
-                    }
-                }
+                & $extractStaticJsUrls $jsContent $jsInitiator
             }
             catch {
                 $rootErr = Get-UrlRootErrorMessage -Exception $_.Exception
                 $allJsErrors.Add("[$jsInitiator] Fetch/Read error: $(ConvertTo-UrlSanitizedText $rootErr)")
                 continue
             }
+            finally {
+                if ($null -ne $jsResp) { $jsResp.Dispose() }
+            }
         }
     }
 
-    if ($HasJint) {
+    if ($HasJint -and $null -ne $JsSandbox) {
         try {
             Reset-JintConstraints -Engine $JsSandbox.Engine
-            $JsSandbox.Engine.Execute("__triggerLifecycle();") | Out-Null
+            [void]$JsSandbox.Engine.Invoke($JsSandbox.TriggerLifecycle, [object[]]@())
         }
         catch {
             $allJsErrors.Add("[lifecycle] $(ConvertTo-UrlSanitizedText $_.Exception.Message)")

@@ -45,68 +45,72 @@ function Invoke-UrlRedirectTrace {
 
         $response = $null
         try {
-            $response = $Client.GetAsync($hopUri, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
-        }
-        catch {
-            $rootErr = Get-UrlRootErrorMessage -Exception $_.Exception
-            if ($hopCount -eq 1 -and $hopUri.Scheme -eq 'https') {
-                Write-Host "    [!] HTTPS failed ($(ConvertTo-UrlSanitizedText $rootErr)) -> Falling back to HTTP..." @pen
-                $uriBuilder = [System.UriBuilder]::new($hopUri)
-                $uriBuilder.Scheme = 'http'
-                if ($uriBuilder.Port -eq 443) { $uriBuilder.Port = -1 }
+            try {
+                $response = $Client.GetAsync($hopUri, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+            }
+            catch {
+                $rootErr = Get-UrlRootErrorMessage -Exception $_.Exception
+                if ($hopCount -eq 1 -and $hopUri.Scheme -eq 'https') {
+                    Write-Host "    [!] HTTPS failed ($(ConvertTo-UrlSanitizedText $rootErr)) -> Falling back to HTTP..." @pen
+                    $uriBuilder = [System.UriBuilder]::new($hopUri)
+                    $uriBuilder.Scheme = 'http'
+                    if ($uriBuilder.Port -eq 443) { $uriBuilder.Port = -1 }
 
-                $fallbackUri   = $uriBuilder.Uri
-                $fallbackCheck = Test-SafePublicUri -Uri $fallbackUri
-                if (-not $fallbackCheck.Safe) {
-                    Write-Host "    [BLOCKED] $(ConvertTo-UrlSanitizedText $fallbackUri.AbsoluteUri) -> $($fallbackCheck.Reason)" @pen
-                    break
+                    $fallbackUri   = $uriBuilder.Uri
+                    $fallbackCheck = Test-SafePublicUri -Uri $fallbackUri
+                    if (-not $fallbackCheck.Safe) {
+                        Write-Host "    [BLOCKED] $(ConvertTo-UrlSanitizedText $fallbackUri.AbsoluteUri) -> $($fallbackCheck.Reason)" @pen
+                        break
+                    }
+
+                    $currentUrl  = $fallbackUri.AbsoluteUri
+                    $finalUriObj = $fallbackUri
+                    $hopUri      = $fallbackUri
+                    $response    = $Client.GetAsync($hopUri, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
                 }
+                else {
+                    throw
+                }
+            }
 
-                $currentUrl  = $fallbackUri.AbsoluteUri
-                $finalUriObj = $fallbackUri
-                $hopUri      = $fallbackUri
-                $response    = $Client.GetAsync($hopUri).GetAwaiter().GetResult()
+            $statusCode = [int]$response.StatusCode
+            $cleanHop   = ConvertTo-UrlSanitizedText $currentUrl
+
+            Write-Host "    [$statusCode] $cleanHop" @cha
+
+            if ($SeenUrls.Add("Redirect|$cleanHop")) {
+                $DetectedItems.Add([PSCustomObject]@{
+                    Layer       = 'Redirect'
+                    Type        = 'Document'
+                    Initiator   = if ($hopCount -eq 1) { 'Initial Request' } else { "Hop $($hopCount - 1)" }
+                    DetectedUrl = $cleanHop
+                })
+            }
+
+            if ($statusCode -in 301, 302, 303, 307, 308 -and $response.Headers.Location) {
+                $nextUri = $response.Headers.Location
+                if (-not $nextUri.IsAbsoluteUri) {
+                    $resolvedNext = $null
+                    if (-not [System.Uri]::TryCreate($hopUri, $nextUri, [ref]$resolvedNext)) {
+                        Write-Host "    [!] Invalid redirect Location header from $cleanHop" @pen
+                        break
+                    }
+                    $nextUri = $resolvedNext
+                }
+                $currentUrl  = $nextUri.AbsoluteUri
+                $finalUriObj = $nextUri
             }
             else {
-                throw
-            }
-        }
+                $mediaType = if ($response.Content.Headers.ContentType -and $response.Content.Headers.ContentType.MediaType) {
+                    $response.Content.Headers.ContentType.MediaType.ToLowerInvariant()
+                }
+                else { "" }
 
-        $statusCode = [int]$response.StatusCode
-        $cleanHop   = ConvertTo-UrlSanitizedText $currentUrl
+                $isNonHtmlBinary = ($mediaType -ne "") -and (
+                    $mediaType -notmatch '^(text/|application/(xhtml\+xml|xml|json|javascript|x-javascript))'
+                )
 
-        Write-Host "    [$statusCode] $cleanHop" @cha
-
-        if ($SeenUrls.Add("Redirect|$cleanHop")) {
-            $DetectedItems.Add([PSCustomObject]@{
-                Layer       = 'Redirect'
-                Type        = 'Document'
-                Initiator   = if ($hopCount -eq 1) { 'Initial Request' } else { "Hop $($hopCount - 1)" }
-                DetectedUrl = $cleanHop
-            })
-        }
-
-        if ($statusCode -in 301, 302, 303, 307, 308 -and $response.Headers.Location) {
-            $nextUri = $response.Headers.Location
-            if (-not $nextUri.IsAbsoluteUri) {
-                $nextUri = [System.Uri]::new($hopUri, $nextUri)
-            }
-            $currentUrl  = $nextUri.AbsoluteUri
-            $finalUriObj = $nextUri
-            $response.Dispose()
-        }
-        else {
-            $mediaType = if ($response.Content.Headers.ContentType -and $response.Content.Headers.ContentType.MediaType) {
-                $response.Content.Headers.ContentType.MediaType.ToLowerInvariant()
-            }
-            else { "" }
-
-            $isNonHtmlBinary = ($mediaType -ne "") -and (
-                $mediaType -notmatch '^(text/|application/(xhtml\+xml|xml|json|javascript|x-javascript))'
-            )
-
-            if ($isNonHtmlBinary) {
-                try {
+                if ($isNonHtmlBinary) {
                     $contentLen = if ($null -ne $response.Content.Headers.ContentLength) { "$($response.Content.Headers.ContentLength) bytes" } else { "unknown size" }
                     $cleanMedia = ConvertTo-UrlSanitizedText $mediaType
                     Write-Host "    [!] Non-HTML Payload Detected: $cleanMedia ($contentLen)" @pen
@@ -126,18 +130,13 @@ function Invoke-UrlRedirectTrace {
                         FinalUri  = $finalUriObj
                     }
                 }
-                finally {
-                    $response.Dispose()
-                }
-            }
 
-            try {
                 $finalHtml = Read-SafeHttpResponseString -Response $response -MaxBytes $MaxResponseBytes
+                break
             }
-            finally {
-                $response.Dispose()
-            }
-            break
+        }
+        finally {
+            if ($null -ne $response) { $response.Dispose() }
         }
     }
 
@@ -178,7 +177,13 @@ function Get-HtmlNetworkAssets {
     $extScriptCap  = 15
 
     $allScriptsPattern = '<script\b(?<attrs>[^>]*)>(?<inner>[\s\S]*?)</script>'
-    $allScriptMatches  = [regex]::Matches($Html, $allScriptsPattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase, $RegexTimeout)
+    $allScriptMatches  = @()
+    try {
+        $allScriptMatches = [regex]::Matches($Html, $allScriptsPattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase, $RegexTimeout)
+    }
+    catch [System.Text.RegularExpressions.RegexMatchTimeoutException] {
+        Write-Host "    [!] Regex timeout while extracting script blocks; continuing with partial results." @ChaStyle
+    }
 
     foreach ($sm in $allScriptMatches) {
         $attrs    = $sm.Groups['attrs'].Value
@@ -188,8 +193,15 @@ function Get-HtmlNetworkAssets {
             continue
         }
 
-        $srcMatch = [regex]::Match($attrs, '(?i)\bsrc\s*=\s*["''](?<src>[^"'']+)["'']', [System.Text.RegularExpressions.RegexOptions]::None, $RegexTimeout)
-        if ($srcMatch.Success) {
+        $srcMatch = $null
+        try {
+            $srcMatch = [regex]::Match($attrs, '(?i)\bsrc\s*=\s*["''](?<src>[^"'']+)["'']', [System.Text.RegularExpressions.RegexOptions]::None, $RegexTimeout)
+        }
+        catch [System.Text.RegularExpressions.RegexMatchTimeoutException] {
+            continue
+        }
+
+        if ($srcMatch -and $srcMatch.Success) {
             $rawSrc = $srcMatch.Groups['src'].Value.Trim()
             $resU   = $null
             if ([System.Uri]::TryCreate($FinalUri, $rawSrc, [ref]$resU) -and $resU.Scheme -in 'http', 'https') {
@@ -214,7 +226,13 @@ function Get-HtmlNetworkAssets {
     }
 
     $tagPattern  = '<(?<tag>script|iframe|link|img|source|form|object|embed)\b[^>]*?\b(?:src|href|action|data)\s*=\s*["''](?<val>[^"'']+)["''][^>]*>'
-    $htmlMatches = [regex]::Matches($Html, $tagPattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase, $RegexTimeout)
+    $htmlMatches = @()
+    try {
+        $htmlMatches = [regex]::Matches($Html, $tagPattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase, $RegexTimeout)
+    }
+    catch [System.Text.RegularExpressions.RegexMatchTimeoutException] {
+        Write-Host "    [!] Regex timeout while extracting HTML asset tags; continuing with partial results." @ChaStyle
+    }
 
     foreach ($m in $htmlMatches) {
         $tagName = $m.Groups['tag'].Value.ToLower()
@@ -251,7 +269,14 @@ function Get-HtmlNetworkAssets {
     }
 
     $metaRefreshPattern = '<meta\b[^>]*?http-equiv=["'']refresh["''][^>]*?content=["''][^"'']*?\burl\s*=\s*(?<url>[^"'';\s>]+)'
-    $metaMatches = [regex]::Matches($Html, $metaRefreshPattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase, $RegexTimeout)
+    $metaMatches = @()
+    try {
+        $metaMatches = [regex]::Matches($Html, $metaRefreshPattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase, $RegexTimeout)
+    }
+    catch [System.Text.RegularExpressions.RegexMatchTimeoutException] {
+        Write-Host "    [!] Regex timeout while extracting meta refresh tags; continuing with partial results." @ChaStyle
+    }
+
     foreach ($mm in $metaMatches) {
         $rawMetaUrl = $mm.Groups['url'].Value.Trim()
         $resMetaUri = $null
