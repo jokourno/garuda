@@ -1,144 +1,230 @@
 . "$([System.IO.Path]::Combine($PSScriptRoot, 'Private', 'ScannerApplication.ps1'))"
+. "$([System.IO.Path]::Combine($PSScriptRoot, 'Private', 'PopulatePortsHash.ps1'))"
+. "$([System.IO.Path]::Combine($PSScriptRoot, 'Private', 'UpdatePortDatabase.ps1'))"
+. "$([System.IO.Path]::Combine($PSScriptRoot, 'Private', 'PortToScan.ps1'))"
+. "$([System.IO.Path]::Combine($PSScriptRoot, 'Private', 'ScannerSummary.ps1'))"
 
 function scanner {
+    [CmdletBinding()]
     param(
         [string[]]$targets,
         [switch]$quickScan,
-        [int]$pMin,
-        [int]$pMax,
+        [int]$pMin = 1,
+        [int]$pMax = 65535,
         [string[]]$ports
     )
 
+    $hasPMin = $PSBoundParameters.ContainsKey('pMin')
+    $hasPMax = $PSBoundParameters.ContainsKey('pMax')
+
+    function Test-IsInternalIPAddress {
+        param([System.Net.IPAddress]$Address)
+        if ($null -eq $Address) { return $false }
+
+        $addr = if ($Address.IsIPv4MappedToIPv6) { $Address.MapToIPv4() } else { $Address }
+        if ([System.Net.IPAddress]::IsLoopback($addr)) { return $true }
+
+        if ($addr.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+            $b = $addr.GetAddressBytes()
+            return (
+                ($b[0] -eq 10) -or
+                ($b[0] -eq 172 -and $b[1] -ge 16 -and $b[1] -le 31) -or
+                ($b[0] -eq 192 -and $b[1] -eq 168) -or
+                ($b[0] -eq 169 -and $b[1] -eq 254) -or
+                ($b[0] -eq 100 -and $b[1] -ge 64 -and $b[1] -le 127)
+            )
+        }
+
+        if ($addr.IsIPv6LinkLocal) { return $true }
+        $v6Bytes = $addr.GetAddressBytes()
+        return (($v6Bytes[0] -band 0xFE) -eq 0xFC)
+    }
+
+    $getIpSortKey = {
+        param([string]$Address)
+        $parsed = $null
+        if ([System.Net.IPAddress]::TryParse($Address, [ref]$parsed) -and
+            $parsed.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+            $b = $parsed.GetAddressBytes()
+            return [uint64](
+                ([uint64]$b[0] -shl 24) -bor
+                ([uint64]$b[1] -shl 16) -bor
+                ([uint64]$b[2] -shl 8) -bor
+                [uint64]$b[3]
+            )
+        }
+        return [uint64]::MaxValue
+    }
+
     function scannerTransport {
-        if ($targets[0] -eq "") {
+        $seenTargets  = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        $cleanTargets = [System.Collections.Generic.List[string]]::new()
+        foreach ($rawTarget in $targets) {
+            $trimmed = if ($null -ne $rawTarget) { $rawTarget.Trim() } else { "" }
+            if (-not [string]::IsNullOrWhiteSpace($trimmed) -and $seenTargets.Add($trimmed)) {
+                $cleanTargets.Add($trimmed)
+            }
+        }
+
+        if ($cleanTargets.Count -eq 0) {
             Write-Host "You must specify at least one target with -targets.`nExiting now." @Pen
             return
         }
 
-        $garudaDataDir = [System.IO.Path]::Combine([Environment]::GetFolderPath('LocalApplicationData'), 'Garuda')
-        $PortListPath = [System.IO.Path]::Combine($garudaDataDir, 'ports.txt')
-
-        . "$([System.IO.Path]::GetFullPath([System.IO.Path]::Combine($PSScriptRoot, 'Private', 'PopulatePortsHash.ps1')))"
-        . "$([System.IO.Path]::GetFullPath([System.IO.Path]::Combine($PSScriptRoot, 'Private', 'UpdatePortDatabase.ps1')))"
-
         $portsHashTable = updatePortDatabase
 
-        $result = [System.Collections.Concurrent.ConcurrentDictionary[object, object]]::new() 
+        $hasSpecificPortInput = (@($ports | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })).Count -gt 0
+        $portScanParams = @{
+            QuickScan = $quickScan
+            Ports     = $ports
+            PMin      = $pMin
+            PMax      = $pMax
+        }
+        $portsToScan   = @(portToScan @portScanParams)
+        $totalPorts    = $portsToScan.Count
+        $specificPorts = if (-not $quickScan -and $hasSpecificPortInput) { $portsToScan } else { [int[]]@() }
 
-        foreach ($target in $targets) {
+        $result            = [System.Collections.Concurrent.ConcurrentDictionary[string, object]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        $resolvedTargetMap = [hashtable]::new([System.StringComparer]::OrdinalIgnoreCase)
+        $resolvedIpObjMap  = [hashtable]::new([System.StringComparer]::OrdinalIgnoreCase)
+
+        foreach ($target in $cleanTargets) {
             try {
-                $resolvedIP = [System.Net.Dns]::GetHostAddresses($target)[0]
-                $TargetIP = $resolvedIP.IPAddressToString
-                $TargetFamily = $resolvedIP.AddressFamily
-            } catch {
+                $addresses = [System.Net.Dns]::GetHostAddresses($target)
+                if ($null -eq $addresses -or $addresses.Count -eq 0) {
+                    throw "No IP address returned."
+                }
+                $resolvedIP = $addresses[0]
+                $targetIPString = $resolvedIP.IPAddressToString
+                $targetFamily   = $resolvedIP.AddressFamily
+
+                $resolvedTargetMap[$target] = $targetIPString
+                $resolvedIpObjMap[$target]  = $resolvedIP
+            }
+            catch {
                 Write-Warning "Failed to find IP for host: $target. Skipping this target..."
                 continue
             }
 
-            . "$([System.IO.Path]::GetFullPath([System.IO.Path]::Combine($PSScriptRoot, 'Private', 'PortToScan.ps1')))"
-            
-            $portsToScan = portToScan -QuickScan:$quickScan -Ports $ports -PMin $pMin -PMax $pMax
-            $totalPorts = $portsToScan.Count
-
             if ($totalPorts -gt 0) {
-                0..($totalPorts - 1) | ForEach-Object -Parallel {
-                    $index = $_
-                    $portsToScan = $using:portsToScan
-                    $port = $portsToScan[$index]
-                    
-                    $Target = $using:target
-                    $TargetIP = $using:TargetIP
-                    $TargetFamily = $using:TargetFamily
-                    $portsHashTable = $using:portsHashTable
-                    $portInt = [Int]$port
-                    $localResult = $using:result
-                    $totalPorts = $using:totalPorts
+                $isInternalTarget = Test-IsInternalIPAddress -Address $resolvedIP
+                $timeoutMs        = if ($isInternalTarget) { 100 } else { 500 }
+                $progressStep     = [Math]::Max(1, [int]($totalPorts / 100))
+                $doneCount        = 0
 
-                    $completed = (($index + 1) / $totalPorts) * 100
-                    Write-Progress -Activity "Scanning ${Target}:$port" -Status "$([math]::Round($completed, 2))% complete" -PercentComplete $completed
+                try {
+                    $portsToScan | ForEach-Object -Parallel {
+                        $portInt        = [int]$_
+                        $Target         = $using:target
+                        $ipAddr         = $using:resolvedIP
+                        $TargetFamily   = $using:targetFamily
+                        $portsHashTable = $using:portsHashTable
+                        $localResult    = $using:result
+                        $timeoutMs      = $using:timeoutMs
 
-                    $obj = [System.Net.Sockets.Socket]::new(
-                        $TargetFamily, 
-                        [System.Net.Sockets.SocketType]::Stream, 
-                        [System.Net.Sockets.ProtocolType]::Tcp
-                    )
+                        $obj        = $null
+                        $connect    = $null
+                        $waitHandle = $null
 
-                    $obj.NoDelay = $true
-                    $obj.SendTimeout = ($TargetIP -match '^10\.|^192\.168\.|^172\.(1[6-9]|2[0-9]|3[0-1])\.|^127\.') ? 100 : 500
-                    $obj.ReceiveTimeout = $obj.SendTimeout
+                        try {
+                            $obj = [System.Net.Sockets.Socket]::new(
+                                $TargetFamily,
+                                [System.Net.Sockets.SocketType]::Stream,
+                                [System.Net.Sockets.ProtocolType]::Tcp
+                            )
+                            $obj.NoDelay = $true
 
-                    $ip = [System.Net.IPAddress]::Parse($TargetIP)
-                    $endpoint = [System.Net.IPEndPoint]::new($ip, $port)
-                    
-                    try {
-                        $connect = $obj.BeginConnect($endpoint, $null, $null)
-                        $Wait = $connect.AsyncWaitHandle.WaitOne($obj.SendTimeout, $false)
+                            $endpoint   = [System.Net.IPEndPoint]::new($ipAddr, $portInt)
+                            $connect    = $obj.BeginConnect($endpoint, $null, $null)
+                            $waitHandle = $connect.AsyncWaitHandle
 
-                        if (-not $Wait) {
-                            Write-Verbose -Message "$Target 'port' $port 'Closed - Timeout'" -Verbose
-                        }
-                        else {
-                            if ($obj.Connected) {
+                            if (-not $waitHandle.WaitOne($timeoutMs)) {
+                                Write-Verbose -Message "$Target port $portInt Closed - Timeout"
+                            }
+                            elseif ($obj.Connected) {
                                 $obj.EndConnect($connect)
+                                Write-Verbose -Message "$Target port $portInt Open"
 
-                                $value = "Open"
-                                Write-Verbose -Message "$Target 'port' $port Open'" -Verbose
-
-                                if ($portsHashTable.ContainsKey($portInt)) {
-                                    $Service = $portsHashTable[$portInt].Split('|')
+                                $svcParts = if ($portsHashTable.ContainsKey($portInt)) {
+                                    $portsHashTable[$portInt].Split('|')
                                 }
                                 else {
-                                    $Service = @("Unknown", "Unknown")
+                                    @("Unknown", "Unknown")
                                 }
+                                $svcName = if ($svcParts.Count -ge 1 -and -not [string]::IsNullOrWhiteSpace($svcParts[0])) { $svcParts[0] } else { "Unknown" }
+                                $svcDesc = if ($svcParts.Count -ge 2 -and -not [string]::IsNullOrWhiteSpace($svcParts[1])) { $svcParts[1] } else { "Unknown" }
 
                                 $r = [PSCustomObject]@{
-                                    Host = $Target
-                                    Port = $port
-                                    State = $value
-                                    L4_Service = $Service[0]
-                                    "IANA Standard Description" = $Service[1]
+                                    Host                        = $Target
+                                    Port                        = $portInt
+                                    State                       = "Open"
+                                    L4_Service                  = $svcName
+                                    "IANA Standard Description" = $svcDesc
                                 }
 
-                                $key = $Target + ":" + $port
-                                $localResult[$key] = $r
+                                $localResult["${Target}:${portInt}"] = $r
                             }
                             else {
-                                Write-Verbose -Message "$Target 'port' $port 'Closed - Refused'" -Verbose
+                                Write-Verbose -Message "$Target port $portInt Closed - Refused"
                             }
                         }
-                    } catch {
-                        Write-Verbose -Message "$Target 'port' $port 'Error: $($_.Exception.Message)'" -Verbose
-                    } finally {
-                        $obj.Close()
-                        $obj.Dispose()
+                        catch [System.Net.Sockets.SocketException] {
+                            Write-Verbose -Message "$Target port $portInt Closed - $($_.Exception.Message)"
+                        }
+                        catch {
+                            Write-Verbose -Message "$Target port $portInt Error: $($_.Exception.Message)"
+                        }
+                        finally {
+                            if ($null -ne $obj)        { $obj.Dispose() }
+                            if ($null -ne $waitHandle) { $waitHandle.Dispose() }
+                        }
+
+                        $true
+                    } @ThrottleCreat | ForEach-Object {
+                        $doneCount++
+                        if (($doneCount % $progressStep -eq 0) -or $doneCount -eq $totalPorts) {
+                            $pct = [int](($doneCount / $totalPorts) * 100)
+                            Write-Progress -Activity "Scanning $target ($targetIPString)" -Status "$doneCount / $totalPorts ports checked" -PercentComplete $pct
+                        }
                     }
-                } @ThrottleCreat
+                }
+                finally {
+                    Write-Progress -Activity "Scanning $target ($targetIPString)" -Completed
+                }
             }
         }
 
         Write-Host "`n[+] Layer 4 Scan Results:" @App
-        
-        $result.Values | ForEach-Object {
+
+        $phase1Data = @(
+            $result.Values |
+            Sort-Object -Property { & $getIpSortKey $(if ($resolvedTargetMap.ContainsKey($_.Host)) { $resolvedTargetMap[$_.Host] } else { $_.Host }) }, Host, { [int]$_.Port }
+        )
+
+        $phase1Data | ForEach-Object {
             $dto = [HostResult]::new($_.Host)
-            $dto.Port = $_.Port
+            $dto.Port = [int]$_.Port
             $dto.State = $_.State
             $dto.Service = $_.L4_Service
             $dto.IANADescription = $_."IANA Standard Description"
             $dto
-        } | Sort-Object IPAddress, Port | Select-Object IPAddress, Port, State, Service, IANADescription | Format-Table -AutoSize
+        } | Select-Object IPAddress, Port, State, Service, IANADescription | Format-Table -AutoSize
 
-        $phase1Data = $result.Values | Sort-Object host, port 
-        $openPorts = $phase1Data | Where-Object { $_.State -eq "Open" }
+        $openPorts      = @($phase1Data | Where-Object { $_.State -eq "Open" })
+        $layer7Executed = $false
 
         if ($openPorts.Count -gt 0) {
             Write-Host ""
             $answer = Read-Host "There are $($openPorts.Count) open ports. Proceed with Layer 7 validation? (y/n)"
             if ($answer -match "^y") {
+                $layer7Executed = $true
                 scannerApplication -OpenPorts $openPorts
-            } else {
+            }
+            else {
                 Write-Host "Scanning stopped at Layer 4."
             }
-        } else {
+        }
+        else {
             Write-Host "`nNo open ports were found for Layer 7 validation." @Cha
             Write-Host "[*] Possible reasons for empty results:" @Dim
             Write-Host " 1. Target Firewall/WAF/IPS packet drop." @Dim
@@ -148,22 +234,18 @@ function scanner {
             Write-Host " 5. Local socket or thread exhaustion." @Dim
         }
 
-        # ==========================================================
-        # Konklusi Dinamis Satu Paragraf (Port & Service Scan Summary)
-        # ==========================================================
-        $cleanTargets = @($targets | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-        $internalPattern = '^(10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|192\.168\.|127\.)'
-
         $internalCount = 0
         $publicCount   = 0
         foreach ($t in $cleanTargets) {
-            $checkAddr = $t
-            try {
-                $dnsAddr = [System.Net.Dns]::GetHostAddresses($t) | Select-Object -First 1
-                if ($null -ne $dnsAddr) { $checkAddr = $dnsAddr.IPAddressToString }
-            } catch {}
+            $parsedAddr = $null
+            if ($resolvedIpObjMap.ContainsKey($t)) {
+                $parsedAddr = $resolvedIpObjMap[$t]
+            }
+            else {
+                [void][System.Net.IPAddress]::TryParse($t, [ref]$parsedAddr)
+            }
 
-            if ($checkAddr -match $internalPattern) { $internalCount++ } else { $publicCount++ }
+            if (Test-IsInternalIPAddress -Address $parsedAddr) { $internalCount++ } else { $publicCount++ }
         }
 
         $scopeSegmentText = if ($internalCount -gt 0 -and $publicCount -eq 0) {
@@ -176,129 +258,27 @@ function scanner {
             "campuran (internal dan publik)"
         }
 
-        $targetDescriptor = if ($cleanTargets.Count -eq 1) {
-            $singleT = $cleanTargets[0]
-            if ($TargetIP -and $TargetIP -ne $singleT) {
-                "target $scopeSegmentText $singleT ($TargetIP)"
-            }
-            else {
-                "target $scopeSegmentText $singleT"
-            }
+        $singleResolvedIP = if ($cleanTargets.Count -eq 1 -and $resolvedTargetMap.ContainsKey($cleanTargets[0])) {
+            $resolvedTargetMap[$cleanTargets[0]]
         }
         else {
-            "$($cleanTargets.Count) target $scopeSegmentText ($($cleanTargets -join ', '))"
+            ""
         }
 
-        $cleanPorts       = @($ports | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-        $hasRange         = ($pMin -gt 0 -or $pMax -gt 0)
-        $hasSpecificPorts = ($cleanPorts.Count -gt 0)
-
-        $scanScopeText = if ($hasRange -and $hasSpecificPorts) {
-            "pada rentang port $pMin-$pMax serta $($cleanPorts.Count) port spesifik ($($cleanPorts -join ', '))"
+        $summaryParams = @{
+            Targets                = @($cleanTargets)
+            OpenPorts              = $openPorts
+            SingleTargetResolvedIP = $singleResolvedIP
+            ScopeSegment           = $scopeSegmentText
+            SpecificPorts          = $specificPorts
+            QuickScan              = [bool]$quickScan
+            HasRange               = ($hasPMin -or $hasPMax)
+            PMin                   = $pMin
+            PMax                   = $pMax
+            TotalPorts             = $totalPorts
+            Layer7Executed         = $layer7Executed
         }
-        elseif ($hasRange) {
-            "pada rentang port $pMin-$pMax"
-        }
-        elseif ($hasSpecificPorts) {
-            "pada $($cleanPorts.Count) port spesifik ($($cleanPorts -join ', '))"
-        }
-        elseif ($quickScan) {
-            "pada daftar port utama (Quick Scan)"
-        }
-        elseif ($totalPorts -gt 0) {
-            "pada $totalPorts port terdaftar"
-        }
-        else {
-            "pada cakupan port yang dikonfigurasi"
-        }
-
-        $openPortList = @($openPorts)
-        if ($openPortList.Count -eq 0) {
-            $mitigationZeroOpen = if ($scopeSegmentText -eq "internal") {
-                "sehingga validasi Layer 7 tidak diperlukan dan host kemungkinan dalam kondisi tidak aktif, tidak menjalankan layanan TCP pada port uji, atau terlindungi aturan firewall lokal."
-            }
-            else {
-                "sehingga validasi Layer 7 tidak diperlukan dan host kemungkinan dilindungi kebijakan firewall perimeter yang menyaring koneksi masuk atau sedang tidak aktif pada port yang diuji."
-            }
-
-            $conclusionParagraph = "Pemindaian Layer 4 terhadap $targetDescriptor $scanScopeText tidak menemukan satu pun port TCP yang berstatus terbuka (seluruh koneksi timeout atau ditolak), $mitigationZeroOpen"
-        }
-        else {
-            $layer7Executed = ($answer -match "^y")
-            $layer7StatusText = if ($layer7Executed) {
-                "dengan validasi lanjutan Layer 7 telah dijalankan untuk memverifikasi respons layanan aplikasi aktif"
-            }
-            else {
-                "sementara validasi lanjutan Layer 7 tidak dijalankan sehingga identifikasi layanan masih berbasis pemetaan port IANA Layer 4"
-            }
-
-            # Format daftar port terbuka
-            $formattedOpenItems = @()
-            if ($cleanTargets.Count -eq 1) {
-                $sortedSinglePorts = $openPortList | Sort-Object { [int]$_.Port }
-                $formattedOpenItems = @($sortedSinglePorts | ForEach-Object {
-                    $svcName = if (-not [string]::IsNullOrWhiteSpace($_.L4_Service) -and $_.L4_Service -ne 'Unknown') { $_.L4_Service } else { "Unknown" }
-                    "$($_.Port) ($svcName)"
-                })
-            }
-            else {
-                $groupedByHost = $openPortList | Group-Object -Property Host
-                $formattedOpenItems = @($groupedByHost | ForEach-Object {
-                    $hName = $_.Name
-                    $hPorts = ($_.Group | Sort-Object { [int]$_.Port } | ForEach-Object {
-                        $svcName = if (-not [string]::IsNullOrWhiteSpace($_.L4_Service) -and $_.L4_Service -ne 'Unknown') { $_.L4_Service } else { "Unknown" }
-                        "$($_.Port)/$svcName"
-                    }) -join ", "
-                    "$hName [$hPorts]"
-                })
-            }
-
-            $maxDisplayItems = 8
-            $portsSummaryText = if ($formattedOpenItems.Count -le $maxDisplayItems) {
-                if ($formattedOpenItems.Count -eq 1) {
-                    $formattedOpenItems[0]
-                }
-                elseif ($formattedOpenItems.Count -eq 2) {
-                    "$($formattedOpenItems[0]) dan $($formattedOpenItems[1])"
-                }
-                else {
-                    "$($formattedOpenItems[0..($formattedOpenItems.Count - 2)] -join ', '), dan $($formattedOpenItems[-1])"
-                }
-            }
-            else {
-                $shownSubset = $formattedOpenItems[0..($maxDisplayItems - 1)] -join ', '
-                $remainingCount = $formattedOpenItems.Count - $maxDisplayItems
-                "$shownSubset, serta $remainingCount port terbuka lainnya"
-            }
-
-            # Klasifikasi risiko port terbuka
-            $sensitivePortNums = @(21, 22, 23, 25, 110, 135, 139, 143, 445, 1433, 1521, 3306, 3389, 5432, 5900, 5985, 5986, 6379, 27017)
-            $exposedSensitive  = @($openPortList | Where-Object { [int]$_.Port -in $sensitivePortNums })
-            $unknownServices   = @($openPortList | Where-Object { [string]::IsNullOrWhiteSpace($_.L4_Service) -or $_.L4_Service -eq 'Unknown' })
-
-            $mitigationOpenText = if ($exposedSensitive.Count -gt 0) {
-                $sensList = ($exposedSensitive | Sort-Object { [int]$_.Port } | ForEach-Object { "$($_.Port) ($($_.L4_Service))" } | Select-Object -Unique) -join ", "
-                if ($scopeSegmentText -eq "internal") {
-                    "sehingga teridentifikasi eksposur layanan administrasi, berbagi berkas, atau basis data pada segmen internal ($sensList) yang perlu dipastikan pembatasan aksesnya sesuai kebijakan segmentasi jaringan."
-                }
-                else {
-                    "sehingga teridentifikasi eksposur layanan sensitif pada perimeter publik ($sensList) yang disarankan untuk segera dibatasi melalui firewall/IP whitelisting apabila tidak ditujukan untuk akses eksternal."
-                }
-            }
-            elseif ($unknownServices.Count -gt 0 -and -not $layer7Executed) {
-                "sehingga disarankan untuk menjalankan pemeriksaan banner atau inspeksi Layer 7 guna memastikan identitas layanan non-standar (Unknown) yang aktif serta kesesuaiannya dengan inventaris aset resmi."
-            }
-            else {
-                if ($scopeSegmentText -eq "internal") {
-                    "sehingga disarankan untuk mencocokkan layanan aktif tersebut dengan daftar layanan yang diizinkan pada host internal guna memastikan tidak ada servis tidak sah yang berjalan."
-                }
-                else {
-                    "sehingga disarankan untuk memverifikasi kelayakan eksposur layanan tersebut pada perimeter publik serta memastikan konfigurasi keamanan aplikasinya telah diperkeras."
-                }
-            }
-
-            $conclusionParagraph = "Pemindaian Layer 4 terhadap $targetDescriptor $scanScopeText menemukan $($openPortList.Count) port terbuka, yaitu $portsSummaryText, $layer7StatusText, $mitigationOpenText"
-        }
+        $conclusionParagraph = Get-ScannerSummary @summaryParams
 
         Write-Host "`n[*] Conclusion: $conclusionParagraph" @Cha
     }
