@@ -2,24 +2,30 @@ function Get-AbuseIpStyles {
     [CmdletBinding()]
     param ()
 
-    $chaStyle = if ($script:Cha) { $script:Cha } elseif ($global:Cha) { $global:Cha } else { @{} }
-    $penStyle = if ($script:Pen) { $script:Pen } elseif ($global:Pen) { $global:Pen } else { @{} }
+    $chaVar = Get-Variable -Name Cha -Scope Script -ErrorAction SilentlyContinue
+    if (-not $chaVar) { $chaVar = Get-Variable -Name Cha -Scope Global -ErrorAction SilentlyContinue }
+
+    $penVar = Get-Variable -Name Pen -Scope Script -ErrorAction SilentlyContinue
+    if (-not $penVar) { $penVar = Get-Variable -Name Pen -Scope Global -ErrorAction SilentlyContinue }
 
     return @{
-        Cha = $chaStyle
-        Pen = $penStyle
+        Cha = if ($chaVar -and $chaVar.Value -is [hashtable]) { $chaVar.Value } else { @{} }
+        Pen = if ($penVar -and $penVar.Value -is [hashtable]) { $penVar.Value } else { @{} }
     }
 }
 
 function ConvertTo-SanitizedText {
     [CmdletBinding()]
     param (
+        [AllowNull()]
         [AllowEmptyString()]
         [string]$Text
     )
 
     if ([string]::IsNullOrEmpty($Text)) { return "" }
-    return ($Text -replace '[\x00-\x1F\x7F]', '').Trim()
+    $cleaned = [regex]::Replace($Text, '\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)', '')
+    $cleaned = [regex]::Replace($cleaned, '\x1b\[[0-?]*[ -/]*[@-~]', '')
+    return ([regex]::Replace($cleaned, '[\x00-\x1F\x7F-\x9F]', ' ') -replace '\s+', ' ').Trim()
 }
 
 function Write-AbuseIpReport {

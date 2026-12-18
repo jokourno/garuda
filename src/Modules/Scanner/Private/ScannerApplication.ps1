@@ -1,18 +1,41 @@
 function scannerApplication {
     param(
-        [Parameter(Mandatory=$true)]
+        [Parameter(Mandatory = $true)]
         [array]$OpenPorts
     )
+
+    if ($null -eq $OpenPorts -or $OpenPorts.Count -eq 0) {
+        return
+    }
+
+    $getIpSortKey = {
+        param([string]$Address)
+        $parsed = $null
+        if ([System.Net.IPAddress]::TryParse($Address, [ref]$parsed) -and
+            $parsed.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+            $b = $parsed.GetAddressBytes()
+            return [uint64](
+                ([uint64]$b[0] -shl 24) -bor
+                ([uint64]$b[1] -shl 16) -bor
+                ([uint64]$b[2] -shl 8) -bor
+                [uint64]$b[3]
+            )
+        }
+        return [uint64]::MaxValue
+    }
 
     $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
     $isWin = ($PSVersionTable.PSVersion.Major -lt 6) -or $IsWindows
     $llrtBinaryName = if ($isWin -and $arch -eq 'X64') {
         'llrt-windows-x64-no-sdk.exe'
-    } elseif ($IsLinux -and $arch -eq 'X64') {
+    }
+    elseif ($IsLinux -and $arch -eq 'X64') {
         'llrt-linux-x64-no-sdk'
-    } elseif ($IsMacOS -and $arch -eq 'Arm64') {
+    }
+    elseif ($IsMacOS -and $arch -eq 'Arm64') {
         'llrt-darwin-arm64-no-sdk'
-    } else {
+    }
+    else {
         $null
     }
 
@@ -21,7 +44,7 @@ function scannerApplication {
         $searchDir = if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) { $PSScriptRoot } else { (Get-Location).Path }
         for ($i = 0; $i -lt 5 -and -not [string]::IsNullOrEmpty($searchDir); $i++) {
             $candidate = [System.IO.Path]::Combine($searchDir, 'Runtime', $llrtBinaryName)
-            if (Test-Path -Path $candidate -PathType Leaf) {
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) {
                 $llrtCmd = $candidate
                 break
             }
@@ -30,130 +53,268 @@ function scannerApplication {
         }
     }
 
-    if ($null -ne $llrtCmd) {
-        if (-not $isWin -and (Get-Command chmod -ErrorAction SilentlyContinue)) {
-            & chmod +x $llrtCmd 2>$null
-        }
+    $llrtSucceeded = $false
 
-        Write-Host "`n[+] LLRT engine detected. Using LLRT for Layer 7 optimization..." @Net
-        
+    if ($null -ne $llrtCmd) {
         $scriptPath = [System.IO.Path]::Combine($PSScriptRoot, 'ScannerApplication.js')
-        $tempFile = [System.IO.Path]::GetTempFileName()
-        
-        try {
-            $jsonPayload = ConvertTo-Json -InputObject @($OpenPorts) -Depth 10 -Compress
-            [System.IO.File]::WriteAllText($tempFile, $jsonPayload, [System.Text.UTF8Encoding]::new($false))
-            
-            $llrtOutput = (& $llrtCmd $scriptPath $tempFile) -join ""
-            
-            if (-not [string]::IsNullOrWhiteSpace($llrtOutput)) {
-                $l7Output = @($llrtOutput | ConvertFrom-Json)
-                
-                if ($null -ne $l7Output -and $l7Output.Count -gt 0) {
+
+        if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
+            Write-Host "`n[!] LLRT script not found at $scriptPath." @Pen
+            Write-Host "[*] Falling back to native PowerShell Layer 7 scanning on $($OpenPorts.Count) open port..." @Cha
+        }
+        else {
+            if (-not $isWin) {
+                $isExecutable = $false
+                try {
+                    if ($null -ne [System.IO.File].GetMethod('GetUnixFileMode', [type[]]@([string]))) {
+                        $unixMode = [System.IO.File]::GetUnixFileMode($llrtCmd)
+                        $isExecutable = (([int]$unixMode) -band 0x49) -ne 0
+                    }
+                }
+                catch { }
+
+                if (-not $isExecutable -and (Get-Command chmod -ErrorAction SilentlyContinue)) {
+                    try { & chmod +x $llrtCmd 2>$null } catch { Write-Debug "chmod skipped: $($_.Exception.Message)" }
+                }
+            }
+
+            Write-Host "`n[+] LLRT engine detected. Using LLRT for Layer 7 optimization..." @Net
+            $tempFile = [System.IO.Path]::GetTempFileName()
+
+            try {
+                $payloadItems = @($OpenPorts | ForEach-Object {
+                    [PSCustomObject]@{
+                        Host       = [string]$_.Host
+                        Port       = [int]$_.Port
+                        L4_Service = [string]$_.L4_Service
+                    }
+                })
+                $jsonPayload = ConvertTo-Json -InputObject $payloadItems -Depth 4 -Compress
+                [System.IO.File]::WriteAllText($tempFile, $jsonPayload, [System.Text.UTF8Encoding]::new($false))
+
+                $stdoutLines = [System.Collections.Generic.List[string]]::new()
+                $stderrLines = [System.Collections.Generic.List[string]]::new()
+                $global:LASTEXITCODE = 0
+
+                & $llrtCmd $scriptPath $tempFile 2>&1 | ForEach-Object {
+                    if ($_ -is [System.Management.Automation.ErrorRecord]) {
+                        $stderrLines.Add($_.ToString())
+                    }
+                    else {
+                        $stdoutLines.Add([string]$_)
+                    }
+                }
+
+                $exitCode   = $LASTEXITCODE
+                $llrtOutput = ($stdoutLines -join "").Trim()
+
+                if ($exitCode -ne 0) {
+                    $errDetail = ($stderrLines -join " ").Trim()
+                    if ([string]::IsNullOrWhiteSpace($errDetail)) { $errDetail = "Exit code $exitCode" }
+                    throw "LLRT exited with error ($exitCode): $errDetail"
+                }
+
+                if ([string]::IsNullOrWhiteSpace($llrtOutput)) {
+                    throw "LLRT returned empty output."
+                }
+
+                $parsedOutput = $llrtOutput | ConvertFrom-Json -ErrorAction Stop
+                $l7Output     = @($parsedOutput | Where-Object { $null -ne $_ })
+                $llrtSucceeded = $true
+
+                if ($l7Output.Count -gt 0) {
                     $l7Output | ForEach-Object {
                         $dto = [HostResult]::new($_.Host)
-                        $dto.Port = $_.Port
+                        $dto.Port = [int]$_.Port
                         $dto.Service = $_.L4_Service
                         $dto.L7Banner = $_.L7_Banner
                         $dto
-                    } | Sort-Object IPAddress, Port | Select-Object IPAddress, Port, Service, L7Banner | Format-Table -AutoSize
-                } else {
+                    } |
+                    Sort-Object -Property { & $getIpSortKey $_.IPAddress }, IPAddress, { [int]$_.Port } |
+                    Select-Object IPAddress, Port, Service, L7Banner |
+                    Format-Table -AutoSize
+                }
+                else {
                     Write-Host "`nNo service returns a banner at Layer 7 (LLRT Engine)." @Cha
                 }
-            } else {
-                Write-Host "`nNo service returns a banner at Layer 7 (LLRT Engine)." @Cha
             }
-        } catch {
-            Write-Host "`n[!] LLRT execution failed. Error: $($_.Exception.Message)" @Pen
-        } finally {
-            if (Test-Path $tempFile) { Remove-Item -Path $tempFile -Force }
+            catch {
+                Write-Host "`n[!] LLRT execution failed. Error: $($_.Exception.Message)" @Pen
+                Write-Host "[*] Falling back to native PowerShell Layer 7 scanning on $($OpenPorts.Count) open port..." @Cha
+            }
+            finally {
+                if (Test-Path -LiteralPath $tempFile) {
+                    Remove-Item -LiteralPath $tempFile -Force -ErrorAction SilentlyContinue
+                }
+            }
         }
-    } else {
+    }
+    else {
         Write-Host "`n[!] LLRT binary not found for current OS/Architecture ($arch)." @Cha
         Write-Host "Starting native PowerShell Layer 7 scanning on $($OpenPorts.Count) open port..." @Net
+    }
 
-        $l7Result = [System.Collections.Concurrent.ConcurrentDictionary[object, object]]::new()
+    if (-not $llrtSucceeded) {
+        $hasHttpsTargets = (@($OpenPorts | Where-Object { [int]$_.Port -in 443, 8443 })).Count -gt 0
+        if ($hasHttpsTargets -and -not ('GarudaTlsHelper' -as [type])) {
+            try {
+                Add-Type -TypeDefinition @"
+using System.Net.Security;
+using System.Security.Cryptography.X509Certificates;
+public static class GarudaTlsHelper {
+    public static readonly RemoteCertificateValidationCallback AcceptAnyCertificate =
+        delegate (object sender, X509Certificate certificate, X509Chain chain, SslPolicyErrors sslPolicyErrors) {
+            return true;
+        };
+}
+"@ -ErrorAction Stop
+            }
+            catch {
+                Write-Debug "GarudaTlsHelper compile skipped: $($_.Exception.Message)"
+            }
+        }
+
+        $l7Result = [System.Collections.Concurrent.ConcurrentDictionary[string, object]]::new([System.StringComparer]::OrdinalIgnoreCase)
 
         $OpenPorts | ForEach-Object -Parallel {
-            $item = $_
-            $target = $item.Host
-            $port = $item.Port
-            $key = $target + ":" + $port
-            $banner = "No Banner / Timeout"
+            $item       = $_
+            $target     = [string]$item.Host
+            $portInt    = [int]$item.Port
+            $key        = "${target}:${portInt}"
+            $banner     = "No Banner / Timeout"
+
+            $tcpClient  = $null
+            $connect    = $null
+            $waitHandle = $null
+            $stream     = $null
+            $sslStream  = $null
+            $writer     = $null
+            $readerCts  = $null
 
             try {
-                $tcpClient = [System.Net.Sockets.TcpClient]::new()
-                $connect = $tcpClient.BeginConnect($target, $port, $null, $null)
-                $wait = $connect.AsyncWaitHandle.WaitOne(1000, $false)
+                $tcpClient  = [System.Net.Sockets.TcpClient]::new()
+                $connect    = $tcpClient.BeginConnect($target, $portInt, $null, $null)
+                $waitHandle = $connect.AsyncWaitHandle
 
-                if ($wait -and $tcpClient.Connected) {
+                if ($waitHandle.WaitOne(1000) -and $tcpClient.Connected) {
                     $tcpClient.EndConnect($connect)
-                    
+
                     $stream = $tcpClient.GetStream()
-                    $stream.ReadTimeout = 2000
+                    $stream.ReadTimeout  = 2000
                     $stream.WriteTimeout = 2000
-                    
                     $activeStream = $stream
 
-                    if ($port -in 443, 8443) {
-                        $sslStream = [System.Net.Security.SslStream]::new($stream)
-                        $sslTask = $sslStream.AuthenticateAsClientAsync($target)
+                    if ($portInt -in 443, 8443) {
+                        $sslStream = [System.Net.Security.SslStream]::new($stream, $true)
+                        $sslOptions = [System.Net.Security.SslClientAuthenticationOptions]::new()
+                        $sslOptions.TargetHost = $target
+                        if ('GarudaTlsHelper' -as [type]) {
+                            $sslOptions.RemoteCertificateValidationCallback = [GarudaTlsHelper]::AcceptAnyCertificate
+                        }
+
+                        $sslTask = $sslStream.AuthenticateAsClientAsync($sslOptions)
                         if ($sslTask.Wait(1500)) {
+                            $sslTask.GetAwaiter().GetResult()
                             $activeStream = $sslStream
-                        } else {
-                            throw "SSL Handshake Timeout"
+                        }
+                        else {
+                            throw [System.TimeoutException]::new("SSL Handshake Timeout")
                         }
                     }
 
-                    if ($port -in 80, 8080, 443, 8443) {
-                        $writer = [System.IO.StreamWriter]::new($activeStream)
+                    $isHttpPort = $portInt -in 80, 8080, 443, 8443
+                    if ($isHttpPort) {
+                        $hostHeader = if ($target.Contains(':') -and -not $target.StartsWith('[')) { "[$target]" } else { $target }
+                        if ($portInt -notin 80, 443) {
+                            $hostHeader = "${hostHeader}:${portInt}"
+                        }
+
+                        $writer = [System.IO.StreamWriter]::new($activeStream, [System.Text.UTF8Encoding]::new($false), 1024, $true)
+                        $writer.NewLine = "`r`n"
                         $writer.WriteLine("HEAD / HTTP/1.1")
-                        $writer.WriteLine("Host: $target")
+                        $writer.WriteLine("Host: $hostHeader")
+                        $writer.WriteLine("User-Agent: Garuda/1.0")
                         $writer.WriteLine("Connection: close")
                         $writer.WriteLine("")
                         $writer.Flush()
                     }
 
-                    $reader = [System.IO.StreamReader]::new($activeStream)
-                    $readTask = $reader.ReadLineAsync()
-                    
-                    if ($readTask.Wait(2000)) {
-                        $bannerData = $readTask.Result
-                        if (-not [string]::IsNullOrWhiteSpace($bannerData)) {
-                            $banner = $bannerData.Trim()
+                    $buffer = [byte[]]::new(4096)
+                    $readerCts = [System.Threading.CancellationTokenSource]::new(2000)
+                    $bytesRead = $activeStream.ReadAsync($buffer, 0, $buffer.Length, $readerCts.Token).GetAwaiter().GetResult()
+
+                    if ($bytesRead -gt 0) {
+                        $rawText   = [System.Text.Encoding]::UTF8.GetString($buffer, 0, $bytesRead)
+                        $firstLine = ($rawText -split '\r?\n', 2)[0]
+
+                        $cleaned = [regex]::Replace($firstLine, '\x1b\[[0-?]*[ -/]*[@-~]', '')
+                        $cleaned = ([regex]::Replace($cleaned, '[\x00-\x1f\x7f-\x9f]', ' ') -replace '\s+', ' ').Trim()
+
+                        if ($isHttpPort -and -not [string]::IsNullOrWhiteSpace($cleaned)) {
+                            $serverMatch = [regex]::Match($rawText, '(?im)^Server:\s*([^\r\n]+)')
+                            if ($serverMatch.Success) {
+                                $srv = [regex]::Replace($serverMatch.Groups[1].Value, '\x1b\[[0-?]*[ -/]*[@-~]', '')
+                                $srv = ([regex]::Replace($srv, '[\x00-\x1f\x7f-\x9f]', ' ') -replace '\s+', ' ').Trim()
+                                if (-not [string]::IsNullOrWhiteSpace($srv)) {
+                                    $cleaned = "$cleaned ($srv)"
+                                }
+                            }
+                        }
+
+                        if ($cleaned.Length -gt 200) {
+                            $cleaned = "$($cleaned.Substring(0, 200))..."
+                        }
+
+                        if (-not [string]::IsNullOrWhiteSpace($cleaned)) {
+                            $banner = $cleaned
                         }
                     }
                 }
-            } catch {
+            }
+            catch [System.OperationCanceledException] {
+                $banner = "No Banner / Timeout"
+            }
+            catch [System.AggregateException] {
+                $innerMsg = if ($null -ne $_.Exception.InnerException) { $_.Exception.InnerException.Message } else { $_.Exception.Message }
+                $banner = "Error: $innerMsg"
+            }
+            catch {
                 $banner = "Error: $($_.Exception.Message)"
-            } finally {
-                if ($null -ne $tcpClient) {
-                    $tcpClient.Close()
-                    $tcpClient.Dispose()
-                }
+            }
+            finally {
+                if ($null -ne $readerCts)  { $readerCts.Dispose() }
+                if ($null -ne $writer)     { $writer.Dispose() }
+                if ($null -ne $sslStream)  { $sslStream.Dispose() }
+                if ($null -ne $stream)     { $stream.Dispose() }
+                if ($null -ne $tcpClient)  { $tcpClient.Dispose() }
+                if ($null -ne $waitHandle) { $waitHandle.Dispose() }
             }
 
             $r = [PSCustomObject]@{
-                Host = $target
-                Port = $port
+                Host       = $target
+                Port       = $portInt
                 L4_Service = $item.L4_Service
-                L7_Banner = $banner
+                L7_Banner  = $banner
             }
             $localResult = $using:l7Result
             $localResult[$key] = $r
         } @ThrottleCreat
 
-        $validL7 = $l7Result.Values | Where-Object { $_.L7_Banner -ne "No Banner / Timeout" }
+        $validL7 = @($l7Result.Values | Where-Object { $_.L7_Banner -ne "No Banner / Timeout" })
 
         if ($validL7.Count -gt 0) {
             $validL7 | ForEach-Object {
                 $dto = [HostResult]::new($_.Host)
-                $dto.Port = $_.Port
+                $dto.Port = [int]$_.Port
                 $dto.Service = $_.L4_Service
                 $dto.L7Banner = $_.L7_Banner
                 $dto
-            } | Sort-Object IPAddress, Port | Select-Object IPAddress, Port, Service, L7Banner | Format-Table -AutoSize
-        } else {
+            } |
+            Sort-Object -Property { & $getIpSortKey $_.IPAddress }, IPAddress, { [int]$_.Port } |
+            Select-Object IPAddress, Port, Service, L7Banner |
+            Format-Table -AutoSize
+        }
+        else {
             Write-Host "`nNo service returns a banner at Layer 7." @Cha
         }
     }

@@ -5,11 +5,40 @@ const net = require("node:net");
 
 const TIMEOUT_MS = 2000;
 const MAX_CONCURRENCY = 50;
+const MAX_BANNER_LENGTH = 200;
+const HTTP_PORTS = new Set([80, 8080, 443, 8443]);
+const HTTPS_PORTS = new Set([443, 8443]);
+
+function sanitizeBanner(raw) {
+    if (!raw) return "";
+    const cleaned = String(raw)
+        .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
+        .replace(/[\x00-\x1f\x7f-\x9f]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+
+    if (cleaned.length > MAX_BANNER_LENGTH) {
+        return `${cleaned.slice(0, MAX_BANNER_LENGTH)}...`;
+    }
+    return cleaned;
+}
+
+function formatUrlHost(host) {
+    const trimmed = String(host || "").trim();
+    if (trimmed.includes(":") && !trimmed.startsWith("[")) {
+        return `[${trimmed}]`;
+    }
+    return trimmed;
+}
 
 async function probeHttp(item) {
     const port = Number(item.Port);
-    const protocol = [443, 8443].includes(port) ? "https" : "http";
-    const url = `${protocol}://${item.Host}:${port}/`;
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        return "No Banner / Timeout";
+    }
+
+    const protocol = HTTPS_PORTS.has(port) ? "https" : "http";
+    const url = `${protocol}://${formatUrlHost(item.Host)}:${port}/`;
 
     const controller = new AbortController();
     let timer = null;
@@ -28,16 +57,16 @@ async function probeHttp(item) {
             redirect: "manual",
             signal: controller.signal
         });
-        // Cegah unhandled rejection jika timeoutPromise selesai lebih dulu
         fetchPromise.catch(() => {});
 
         const response = await Promise.race([fetchPromise, timeoutPromise]);
 
-        const statusText = response.statusText ? ` ${response.statusText}` : "";
+        const statusText = response.statusText ? ` ${sanitizeBanner(response.statusText)}` : "";
         const serverHeader = response.headers ? response.headers.get("server") : null;
-        const serverInfo = serverHeader ? ` (${serverHeader.trim()})` : "";
+        const cleanServer = serverHeader ? sanitizeBanner(serverHeader) : "";
+        const serverInfo = cleanServer ? ` (${cleanServer})` : "";
 
-        return `HTTP/1.1 ${response.status}${statusText}${serverInfo}`;
+        return sanitizeBanner(`HTTP/1.1 ${response.status}${statusText}${serverInfo}`) || "No Banner / Timeout";
     } catch (_) {
         return "No Banner / Timeout";
     } finally {
@@ -47,8 +76,13 @@ async function probeHttp(item) {
 
 function probeTcpBanner(item) {
     return new Promise((resolve) => {
-        const host = item.Host;
+        const host = String(item.Host || "").trim();
         const port = Number(item.Port);
+        if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
+            resolve("No Banner / Timeout");
+            return;
+        }
+
         let socket = null;
         let timer = null;
         let settled = false;
@@ -78,19 +112,20 @@ function probeTcpBanner(item) {
 
             socket.on("data", (chunk) => {
                 const rawText = Buffer.from(chunk).toString("utf8");
-                const firstLine = rawText.split(/\r?\n/)[0].trim();
-                finish(firstLine || "No Banner / Timeout");
+                const firstLine = rawText.split(/\r?\n/)[0];
+                const cleanLine = sanitizeBanner(firstLine);
+                finish(cleanLine || "No Banner / Timeout");
             });
 
             socket.on("error", (err) => {
-                const msg = err && err.message ? err.message : String(err);
+                const msg = sanitizeBanner(err && err.message ? err.message : String(err));
                 finish(msg.includes("Timeout") ? "No Banner / Timeout" : `Error: ${msg}`);
             });
 
             socket.on("end", () => finish("No Banner / Timeout"));
             socket.on("close", () => finish("No Banner / Timeout"));
         } catch (err) {
-            const msg = err && err.message ? err.message : String(err);
+            const msg = sanitizeBanner(err && err.message ? err.message : String(err));
             finish(`Error: ${msg}`);
         }
     });
@@ -98,8 +133,7 @@ function probeTcpBanner(item) {
 
 async function probeL7(item) {
     const port = Number(item.Port);
-    const isHttp = [80, 8080, 443, 8443].includes(port);
-    const banner = isHttp ? await probeHttp(item) : await probeTcpBanner(item);
+    const banner = HTTP_PORTS.has(port) ? await probeHttp(item) : await probeTcpBanner(item);
 
     return {
         Host: item.Host,
@@ -130,21 +164,40 @@ async function runWithConcurrency(items, limit, workerFn) {
 
 async function main() {
     const args = process.argv.slice(2);
-    if (args.length === 0) process.exit(0);
+    let exitCode = 0;
 
     try {
+        if (args.length === 0) {
+            console.log("[]");
+            return;
+        }
+
         const rawInput = await fs.readFile(args[0], "utf8");
         const inputData = rawInput.replace(/^\uFEFF/, "");
-        if (!inputData.trim()) process.exit(0);
+        if (!inputData.trim()) {
+            console.log("[]");
+            return;
+        }
 
         const openPorts = JSON.parse(inputData);
+        if (!Array.isArray(openPorts)) {
+            throw new Error("Input payload must be a JSON array.");
+        }
+
+        if (openPorts.length === 0) {
+            console.log("[]");
+            return;
+        }
+
         const results = await runWithConcurrency(openPorts, MAX_CONCURRENCY, probeL7);
         const validResults = results.filter((r) => r.L7_Banner !== "No Banner / Timeout");
 
         console.log(JSON.stringify(validResults));
-    } catch (_) {
+    } catch (err) {
+        exitCode = 1;
+        console.error(err && err.message ? err.message : String(err));
     } finally {
-        process.exit(0);
+        process.exit(exitCode);
     }
 }
 

@@ -15,11 +15,11 @@ function Get-EmailRiskAssessment {
     $isIntelxHit   = ($IntelX.Status -eq 'Exposed')
     $isBreached    = ($Xposed.Status -eq 'Exposed')
     $hasThreatHit  = ($isCompromised -or $isIntelxHit -or $isBreached)
-    $weakDnsAuth   = ($Network.HasMX -and ($Network.SPF -match 'Missing|Weak' -or $Network.DMARC -match 'Missing|p=none'))
+    $weakDnsAuth   = ($Network.HasMX -and ($Network.SPF -notmatch '-all|redirect' -or $Network.DMARC -notin @('p=quarantine', 'p=reject')))
 
-    $osintFootprint = @()
-    if ($Contact.Gravatar.Found) { $osintFootprint += 'profil publik Gravatar' }
-    if ($Contact.PGP.Found) { $osintFootprint += 'kunci publik OpenPGP' }
+    $osintFootprint = [System.Collections.Generic.List[string]]::new()
+    if ($Contact.Gravatar.Found) { $osintFootprint.Add('profil publik Gravatar') }
+    if ($Contact.PGP.Found)      { $osintFootprint.Add('kunci publik OpenPGP') }
     $osintText = if ($osintFootprint.Count -gt 0) {
         "dengan jejak identitas publik berupa $($osintFootprint -join ' dan ') "
     }
@@ -45,10 +45,10 @@ function Get-EmailRiskAssessment {
             " serta didukung konfigurasi autentikasi domain yang memadai (SPF: $($Network.SPF), DMARC: $($Network.DMARC)), sehingga akun ini terpantau aman dan tidak memerlukan tindakan pembatasan akses maupun pemblokiran."
         }
 
-        $unavailableSources = @()
-        if ($IntelX.Status -in @('Skipped', 'Error')) { $unavailableSources += 'Intelligence X' }
-        if ($Cavalier.Status -eq 'Error') { $unavailableSources += 'Hudson Rock Cavalier' }
-        if ($Xposed.Status -eq 'Error') { $unavailableSources += 'XposedOrNot' }
+        $unavailableSources = [System.Collections.Generic.List[string]]::new()
+        if ($IntelX.Status -in @('Skipped', 'Error')) { $unavailableSources.Add('Intelligence X') }
+        if ($Cavalier.Status -eq 'Error')             { $unavailableSources.Add('Hudson Rock Cavalier') }
+        if ($Xposed.Status -eq 'Error')               { $unavailableSources.Add('XposedOrNot') }
 
         $coverageNote = if ($unavailableSources.Count -gt 0) {
             " (catatan: pemeriksaan pada $($unavailableSources -join ', ') tidak tersedia/dilewati)"
@@ -61,14 +61,29 @@ function Get-EmailRiskAssessment {
         $findingClauses = [System.Collections.Generic.List[string]]::new()
 
         if ($isCompromised) {
-            $stealerList = @($Cavalier.Findings | ForEach-Object {
-                if ($_.stealer_family) { $_.stealer_family } else { 'infostealer tidak spesifik' }
-            } | Select-Object -Unique) -join ', '
+            $stealerSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+            foreach ($finding in @($Cavalier.Findings)) {
+                $family = if ($finding.stealer_family) {
+                    [string]$finding.stealer_family
+                }
+                elseif ($finding.malware_path) {
+                    [string]$finding.malware_path
+                }
+                else {
+                    'infostealer tidak spesifik'
+                }
+                [void]$stealerSet.Add($family)
+            }
+            $stealerList = $stealerSet -join ', '
             $findingClauses.Add("terdeteksi dalam $($Cavalier.Count) log infeksi malware infostealer ($stealerList) pada Hudson Rock Cavalier")
         }
 
         if ($isBreached) {
-            $sampleBreaches = (@($Xposed.Findings | Select-Object -First 4) -join ', ')
+            $breachItems    = @($Xposed.Findings)
+            $sampleBreaches = (@($breachItems | Select-Object -First 4) -join ', ')
+            if ($breachItems.Count -gt 4) {
+                $sampleBreaches = "$sampleBreaches, dan $($breachItems.Count - 4) lainnya"
+            }
             $findingClauses.Add("terpapar pada $($Xposed.Count) kebocoran data pihak ketiga di XposedOrNot ($sampleBreaches)")
         }
 
@@ -126,7 +141,7 @@ function Get-EmailRiskAssessment {
         if ($Network.Provider -eq 'Custom / Self-Hosted Mail Server') {
             $recommendations.Add('- Pastikan server email dikelola dengan kontrol anti-spam, enkripsi TLS, dan pemantauan keamanan yang memadai.')
         }
-        if (-not $Network.ReverseDNS) {
+        if ($Network.PrimaryMXIP -and -not $Network.ReverseDNS) {
             $recommendations.Add('- Selaraskan konfigurasi PTR (Reverse DNS) pada server pengirim untuk mencegah penolakan email (bounce) oleh penerima eksternal.')
         }
         if ($Network.SPF -notmatch '-all|redirect') {
