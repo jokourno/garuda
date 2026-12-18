@@ -5,7 +5,11 @@ function Resolve-PhoneMetadata {
         [string]$Number
     )
 
-    $cleaned   = ($Number -replace '[\s\-\.\(\)\u200B-\u200D\uFEFF]', '').Trim()
+    $rawSanitized = [regex]::Replace($Number, '\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)', '')
+    $rawSanitized = [regex]::Replace($rawSanitized, '\x1b\[[0-?]*[ -/]*[@-~]', '')
+    $rawSanitized = [regex]::Replace($rawSanitized, '[\x00-\x1F\x7F-\x9F]', '')
+    $cleaned      = ($rawSanitized -replace '[\s\-\.\(\)\u200B-\u200D\uFEFF]', '').Trim()
+
     $e164      = $cleaned
     $local     = $cleaned
     $country   = 'Unknown'
@@ -14,38 +18,16 @@ function Resolve-PhoneMetadata {
     $isValid   = $false
     $anomalies = [System.Collections.Generic.List[string]]::new()
 
-    if ($cleaned -match '^00([1-9]\d{6,14})$') {
+    if ($cleaned -match '\A00([1-9]\d{6,14})\z') {
         $cleaned = "+$($Matches[1])"
     }
 
-    if ($cleaned -match '^\+?620(8\d{7,11})$') {
+    if ($cleaned -match '\A\+?620(8\d{7,11})\z') {
         $cleaned = "+62$($Matches[1])"
         $anomalies.Add('Redundant leading zero after +62 country code (auto-normalized)')
     }
 
-    if ($cleaned -match '^0(8\d{6,12})$') {
-        $subNum   = $Matches[1]
-        $e164     = "+62$subNum"
-        $local    = $cleaned
-        $country  = 'Indonesia (+62)'
-        $lineType = 'Mobile / Cellular'
-        $isValid  = ($local.Length -ge 10 -and $local.Length -le 13)
-        if (-not $isValid) {
-            $anomalies.Add("Non-standard mobile digit length ($($local.Length) digits; expected 10-13)")
-        }
-    }
-    elseif ($cleaned -match '^\+?62(8\d{6,12})$') {
-        $subNum   = $Matches[1]
-        $e164     = "+62$subNum"
-        $local    = "0$subNum"
-        $country  = 'Indonesia (+62)'
-        $lineType = 'Mobile / Cellular'
-        $isValid  = ($local.Length -ge 10 -and $local.Length -le 13)
-        if (-not $isValid) {
-            $anomalies.Add("Non-standard mobile digit length ($($local.Length) digits; expected 10-13)")
-        }
-    }
-    elseif ($cleaned -match '^(?:\+?62|0)(800|804|809)(\d{5,9})$') {
+    if ($cleaned -match '\A(?:\+?62|0)(800|804|809)(\d{5,9})\z') {
         $svcCode  = $Matches[1]
         $subNum   = $Matches[2]
         $e164     = "+62$svcCode$subNum"
@@ -59,7 +41,29 @@ function Resolve-PhoneMetadata {
             '809' { 'Premium Rate / Legacy Dial-Up'; break }
         }
     }
-    elseif ($cleaned -match '^(?:\+?62|0)([2-79]\d{1,2})(\d{5,8})$') {
+    elseif ($cleaned -match '\A0(8\d{6,12})\z') {
+        $subNum   = $Matches[1]
+        $e164     = "+62$subNum"
+        $local    = $cleaned
+        $country  = 'Indonesia (+62)'
+        $lineType = 'Mobile / Cellular'
+        $isValid  = ($local.Length -ge 10 -and $local.Length -le 13)
+        if (-not $isValid) {
+            $anomalies.Add("Non-standard mobile digit length ($($local.Length) digits; expected 10-13)")
+        }
+    }
+    elseif ($cleaned -match '\A\+?62(8\d{6,12})\z') {
+        $subNum   = $Matches[1]
+        $e164     = "+62$subNum"
+        $local    = "0$subNum"
+        $country  = 'Indonesia (+62)'
+        $lineType = 'Mobile / Cellular'
+        $isValid  = ($local.Length -ge 10 -and $local.Length -le 13)
+        if (-not $isValid) {
+            $anomalies.Add("Non-standard mobile digit length ($($local.Length) digits; expected 10-13)")
+        }
+    }
+    elseif ($cleaned -match '\A(?:\+?62|0)(21|22|24|31|61|(?!21|22|24|31|61)[2-79]\d{2})(\d{5,8})\z') {
         $areaCode = $Matches[1]
         $subNum   = $Matches[2]
         $e164     = "+62$areaCode$subNum"
@@ -69,32 +73,32 @@ function Resolve-PhoneMetadata {
         $isValid  = ($local.Length -ge 9 -and $local.Length -le 12)
 
         $operator = switch -Regex ("0$areaCode") {
-            '^021$'         { 'PSTN Jabodetabek'; break }
-            '^022$'         { 'PSTN Bandung'; break }
-            '^024$'         { 'PSTN Semarang'; break }
-            '^0251$'        { 'PSTN Bogor'; break }
-            '^0254$'        { 'PSTN Serang / Cilegon'; break }
-            '^0271$'        { 'PSTN Surakarta (Solo)'; break }
-            '^0274$'        { 'PSTN Yogyakarta'; break }
-            '^031$'         { 'PSTN Surabaya'; break }
-            '^0341$'        { 'PSTN Malang'; break }
-            '^0361$'        { 'PSTN Denpasar'; break }
-            '^0411$'        { 'PSTN Makassar'; break }
-            '^0511$'        { 'PSTN Banjarmasin'; break }
-            '^0541$'        { 'PSTN Samarinda'; break }
-            '^0542$'        { 'PSTN Balikpapan'; break }
-            '^061$'         { 'PSTN Medan'; break }
-            '^0711$'        { 'PSTN Palembang'; break }
-            '^0721$'        { 'PSTN Bandar Lampung'; break }
-            '^0751$'        { 'PSTN Padang'; break }
-            '^0761$'        { 'PSTN Pekanbaru'; break }
-            '^0778$'        { 'PSTN Batam'; break }
-            '^0911$'        { 'PSTN Ambon'; break }
-            '^0967$'        { 'PSTN Jayapura'; break }
-            default         { "PSTN Regional (0$areaCode)" }
+            '^021$'  { 'PSTN Jabodetabek'; break }
+            '^022$'  { 'PSTN Bandung'; break }
+            '^024$'  { 'PSTN Semarang'; break }
+            '^0251$' { 'PSTN Bogor'; break }
+            '^0254$' { 'PSTN Serang / Cilegon'; break }
+            '^0271$' { 'PSTN Surakarta (Solo)'; break }
+            '^0274$' { 'PSTN Yogyakarta'; break }
+            '^031$'  { 'PSTN Surabaya'; break }
+            '^0341$' { 'PSTN Malang'; break }
+            '^0361$' { 'PSTN Denpasar'; break }
+            '^0411$' { 'PSTN Makassar'; break }
+            '^0511$' { 'PSTN Banjarmasin'; break }
+            '^0541$' { 'PSTN Samarinda'; break }
+            '^0542$' { 'PSTN Balikpapan'; break }
+            '^061$'  { 'PSTN Medan'; break }
+            '^0711$' { 'PSTN Palembang'; break }
+            '^0721$' { 'PSTN Bandar Lampung'; break }
+            '^0751$' { 'PSTN Padang'; break }
+            '^0761$' { 'PSTN Pekanbaru'; break }
+            '^0778$' { 'PSTN Batam'; break }
+            '^0911$' { 'PSTN Ambon'; break }
+            '^0967$' { 'PSTN Jayapura'; break }
+            default  { "PSTN Regional (0$areaCode)" }
         }
     }
-    elseif ($cleaned -match '^(1500\d{3}|140\d{2}|11[02389])$') {
+    elseif ($cleaned -match '\A(1500\d{3}|140\d{2}|11[02389])\z') {
         $e164     = $cleaned
         $local    = $cleaned
         $country  = 'Indonesia (+62)'
@@ -102,7 +106,7 @@ function Resolve-PhoneMetadata {
         $lineType = 'Shortcode / Call Center'
         $isValid  = $true
     }
-    elseif ($cleaned -match '^\+([1-9]\d{6,14})$') {
+    elseif ($cleaned -match '\A\+([1-9]\d{6,14})\z') {
         $digits   = $Matches[1]
         $e164     = $cleaned
         $local    = $cleaned
@@ -156,7 +160,7 @@ function Resolve-PhoneMetadata {
         $anomalies.Add('Unrecognized numbering plan or invalid characters')
     }
 
-    if ($local -match '^(08\d{2})') {
+    if ($lineType -eq 'Mobile / Cellular' -and $local -match '\A(08\d{2})') {
         $prefix = $Matches[1]
         $operator = switch -Regex ($prefix) {
             '^08(11|12|13|21|22|23|51|52|53)' { 'Telkomsel'; break }
@@ -177,7 +181,7 @@ function Resolve-PhoneMetadata {
     if ($numericOnly -match '(0123456|1234567|2345678|3456789|9876543|8765432|7654321|6543210)') {
         $anomalies.Add('Sequential digit pattern detected (test/placeholder pattern)')
     }
-    if ($e164 -match '^\+1\d{3}55501\d{2}$') {
+    if ($e164 -match '\A\+1\d{3}55501\d{2}\z') {
         $anomalies.Add('North American fictional/reserved range (555-0100 to 555-0199)')
     }
 
