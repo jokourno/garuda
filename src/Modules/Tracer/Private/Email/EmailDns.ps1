@@ -2,11 +2,11 @@ function Get-NetworkConnection {
     [CmdletBinding()]
     param (
         [Parameter(Mandatory = $true)]
-        [ValidatePattern('^[^@\s]+@[^@\s]+\.[^@\s]+$')]
+        [ValidatePattern('\A[^@\s]+@[^@\s]+\.[^@\s]+\z')]
         [string]$Address
     )
 
-    $normalized = $Address.Trim().ToLower()
+    $normalized = $Address.Trim().ToLowerInvariant()
     $domain     = ($normalized -split '@', 2)[1]
 
     $osPlatform = if ($null -ne $IsWindows -and $IsWindows) { 'Windows' }
@@ -15,95 +15,156 @@ function Get-NetworkConnection {
     elseif ($env:OS -eq 'Windows_NT') { 'Windows' }
     else { 'Unknown' }
 
+    $hasDig             = $null -ne (Get-Command -Name 'dig' -ErrorAction SilentlyContinue)
+    $hasResolveDnsName  = ($osPlatform -eq 'Windows') -and ($null -ne (Get-Command -Name 'Resolve-DnsName' -ErrorAction SilentlyContinue))
+
+    if ($null -eq $script:GarudaEmailHttpClient) {
+        $handler = [System.Net.Http.SocketsHttpHandler]::new()
+        $handler.PooledConnectionLifetime = [System.TimeSpan]::FromMinutes(2)
+        $handler.AutomaticDecompression   = [System.Net.DecompressionMethods]::GZip -bor [System.Net.DecompressionMethods]::Deflate
+        $client = [System.Net.Http.HttpClient]::new($handler)
+        $client.Timeout = [System.Threading.Timeout]::InfiniteTimeSpan
+        $client.MaxResponseContentBufferSize = 2MB
+        $script:GarudaEmailHttpClient = $client
+    }
+
     $InvokeDigParser = {
         param ([string]$QueryName, [string]$RecordType, [string]$DnsServer = '')
 
-        $digArgs = @('+short', '+time=3', '+tries=1')
+        $isValidArg = if ($RecordType -eq 'PTR') {
+            $parsedPtrIp = $null
+            [System.Net.IPAddress]::TryParse($QueryName, [ref]$parsedPtrIp)
+        }
+        else {
+            $QueryName -match '\A[a-zA-Z0-9_](?:[a-zA-Z0-9_-]{0,61}[a-zA-Z0-9_])?(?:\.[a-zA-Z0-9_](?:[a-zA-Z0-9_-]{0,61}[a-zA-Z0-9_])?)*\.?\z'
+        }
+        if (-not $isValidArg) { return @() }
+
+        $digArgs = [System.Collections.Generic.List[string]]::new()
+        $digArgs.Add('+short')
+        $digArgs.Add('+time=3')
+        $digArgs.Add('+tries=1')
+
         if (-not [string]::IsNullOrWhiteSpace($DnsServer)) {
-            $digArgs += "@$DnsServer"
+            $parsedSrv = $null
+            if (-not [System.Net.IPAddress]::TryParse($DnsServer, [ref]$parsedSrv)) { return @() }
+            $digArgs.Add("@$DnsServer")
         }
 
-        if ($RecordType -eq 'PTR') { $digArgs += @('-x', $QueryName) }
-        else { $digArgs += @($RecordType, $QueryName) }
+        if ($RecordType -eq 'PTR') {
+            $digArgs.Add('-x')
+            $digArgs.Add($QueryName)
+        }
+        else {
+            $digArgs.Add($RecordType)
+            $digArgs.Add($QueryName)
+        }
 
+        $global:LASTEXITCODE = 0
         $rawLines = & dig @digArgs 2>$null
         if ($LASTEXITCODE -ne 0 -or -not $rawLines) { return @() }
 
-        $parsed = @()
+        $parsed = [System.Collections.Generic.List[object]]::new()
         foreach ($line in $rawLines) {
-            $cleanLine = $line.Trim()
-            if ([string]::IsNullOrWhiteSpace($cleanLine) -or $cleanLine -match '^;') { continue }
+            $cleanLine = ([string]$line).Trim()
+            if ([string]::IsNullOrWhiteSpace($cleanLine) -or $cleanLine.StartsWith(';')) { continue }
 
             switch ($RecordType) {
                 'MX' {
-                    if ($cleanLine -match '^(\d+)\s+(.+)$') {
-                        $parsed += [PSCustomObject]@{ Type = 'MX'; Preference = [int]$Matches[1]; NameExchange = $Matches[2].Trim() }
+                    if ($cleanLine -match '\A(\d+)\s+(.+)\z') {
+                        $parsed.Add([PSCustomObject]@{ Type = 'MX'; Preference = [int]$Matches[1]; NameExchange = $Matches[2].Trim() })
                     }
                 }
                 'A' {
-                    if ($cleanLine -match '^\d{1,3}(\.\d{1,3}){3}$') {
-                        $parsed += [PSCustomObject]@{ Type = 'A'; IPAddress = $cleanLine }
+                    $parsedA = $null
+                    if ([System.Net.IPAddress]::TryParse($cleanLine, [ref]$parsedA) -and
+                        $parsedA.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+                        $parsed.Add([PSCustomObject]@{ Type = 'A'; IPAddress = $cleanLine })
                     }
                 }
                 'PTR' {
-                    $parsed += [PSCustomObject]@{ Type = 'PTR'; NameHost = $cleanLine }
+                    $parsed.Add([PSCustomObject]@{ Type = 'PTR'; NameHost = $cleanLine })
                 }
                 'TXT' {
-                    $txtClean = ($cleanLine -replace '^"|"$', '' -replace '"\s+"', '').Trim()
-                    $parsed += [PSCustomObject]@{ Type = 'TXT'; Text = $txtClean }
+                    $txtClean = ($cleanLine -replace '\A"|"\z', '' -replace '"\s+"', '').Trim()
+                    $parsed.Add([PSCustomObject]@{ Type = 'TXT'; Text = $txtClean })
                 }
             }
         }
-        return $parsed
+        return $parsed.ToArray()
     }
 
     $InvokeDohQuery = {
         param ([string]$QueryName, [string]$RecordType)
 
-        $dohName = if ($RecordType -eq 'PTR' -and $QueryName -match '^(\d+)\.(\d+)\.(\d+)\.(\d+)$') {
-            "$($Matches[4]).$($Matches[3]).$($Matches[2]).$($Matches[1]).in-addr.arpa"
-        }
-        else {
-            $QueryName
+        $dohName = $QueryName
+        if ($RecordType -eq 'PTR') {
+            $parsedPtr = $null
+            if ([System.Net.IPAddress]::TryParse($QueryName, [ref]$parsedPtr) -and
+                $parsedPtr.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+                $b = $parsedPtr.GetAddressBytes()
+                $dohName = "$($b[3]).$($b[2]).$($b[1]).$($b[0]).in-addr.arpa"
+            }
         }
 
-        $dohUri  = "https://cloudflare-dns.com/dns-query?name=$([uri]::EscapeDataString($dohName))&type=$RecordType"
-        $headers = @{ 'Accept' = 'application/dns-json' }
-
+        $dohUri = "https://cloudflare-dns.com/dns-query?name=$([System.Uri]::EscapeDataString($dohName))&type=$RecordType"
+        $req    = $null
+        $cts    = $null
+        $resp   = $null
         try {
-            $res = Invoke-RestMethod -Uri $dohUri -Headers $headers -TimeoutSec 8 -ErrorAction Stop
-            if (-not $res.Answer) { return @() }
+            $req = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, $dohUri)
+            [void]$req.Headers.TryAddWithoutValidation('Accept', 'application/dns-json')
+            [void]$req.Headers.TryAddWithoutValidation('User-Agent', 'Garuda-OSINT/1.0')
+            $cts  = [System.Threading.CancellationTokenSource]::new([System.TimeSpan]::FromSeconds(8))
+            $resp = $script:GarudaEmailHttpClient.SendAsync(
+                $req,
+                [System.Net.Http.HttpCompletionOption]::ResponseContentRead,
+                $cts.Token
+            ).GetAwaiter().GetResult()
 
-            $parsed = @()
+            if (-not $resp.IsSuccessStatusCode) { return @() }
+            $body = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+            if ([string]::IsNullOrWhiteSpace($body)) { return @() }
+
+            $res = $body | ConvertFrom-Json -ErrorAction Stop
+            if ($null -eq $res -or -not $res.Answer) { return @() }
+
+            $parsed = [System.Collections.Generic.List[object]]::new()
             foreach ($ans in $res.Answer) {
                 switch ($ans.type) {
                     15 {
-                        if ($RecordType -eq 'MX' -and $ans.data -match '^(\d+)\s+(.+)$') {
-                            $parsed += [PSCustomObject]@{ Type = 'MX'; Preference = [int]$Matches[1]; NameExchange = $Matches[2].Trim() }
+                        if ($RecordType -eq 'MX' -and ([string]$ans.data) -match '\A(\d+)\s+(.+)\z') {
+                            $parsed.Add([PSCustomObject]@{ Type = 'MX'; Preference = [int]$Matches[1]; NameExchange = $Matches[2].Trim() })
                         }
                     }
                     1 {
                         if ($RecordType -eq 'A') {
-                            $parsed += [PSCustomObject]@{ Type = 'A'; IPAddress = $ans.data.Trim() }
+                            $parsed.Add([PSCustomObject]@{ Type = 'A'; IPAddress = ([string]$ans.data).Trim() })
                         }
                     }
                     12 {
                         if ($RecordType -eq 'PTR') {
-                            $parsed += [PSCustomObject]@{ Type = 'PTR'; NameHost = $ans.data.Trim() }
+                            $parsed.Add([PSCustomObject]@{ Type = 'PTR'; NameHost = ([string]$ans.data).Trim() })
                         }
                     }
                     16 {
                         if ($RecordType -eq 'TXT') {
-                            $txtClean = ($ans.data -replace '^"|"$', '' -replace '"\s+"', '').Trim()
-                            $parsed += [PSCustomObject]@{ Type = 'TXT'; Text = $txtClean }
+                            $txtClean = (([string]$ans.data) -replace '\A"|"\z', '' -replace '"\s+"', '').Trim()
+                            $parsed.Add([PSCustomObject]@{ Type = 'TXT'; Text = $txtClean })
                         }
                     }
                 }
             }
-            return $parsed
+            return $parsed.ToArray()
         }
         catch {
+            Write-Debug "DoH query failed for ${QueryName} (${RecordType}): $($_.Exception.Message)"
             return @()
+        }
+        finally {
+            if ($null -ne $resp) { $resp.Dispose() }
+            if ($null -ne $req)  { $req.Dispose() }
+            if ($null -ne $cts)  { $cts.Dispose() }
         }
     }
 
@@ -112,6 +173,10 @@ function Get-NetworkConnection {
 
         switch ($osPlatform) {
             'Windows' {
+                if (-not $hasResolveDnsName) {
+                    return (& $InvokeDohQuery -QueryName $QueryName -RecordType $RecordType)
+                }
+
                 $raw = $null
                 try {
                     $raw = Resolve-DnsName -Name $QueryName -Type $RecordType -DnsOnly -ErrorAction Stop
@@ -123,27 +188,29 @@ function Get-NetworkConnection {
                     catch { return @() }
                 }
 
-                $normalizedRecords = @()
+                $normalizedRecords = [System.Collections.Generic.List[object]]::new()
                 foreach ($r in ($raw | Where-Object { $_.QueryType -eq $RecordType })) {
                     switch ($RecordType) {
-                        'MX'  { $normalizedRecords += [PSCustomObject]@{ Type = 'MX'; Preference = $r.Preference; NameExchange = $r.NameExchange } }
-                        'A'   { $normalizedRecords += [PSCustomObject]@{ Type = 'A'; IPAddress = $r.IPAddress } }
-                        'PTR' { $normalizedRecords += [PSCustomObject]@{ Type = 'PTR'; NameHost = $r.NameHost } }
-                        'TXT' { $normalizedRecords += [PSCustomObject]@{ Type = 'TXT'; Text = ($r.Strings -join '').Trim() } }
+                        'MX'  { $normalizedRecords.Add([PSCustomObject]@{ Type = 'MX'; Preference = $r.Preference; NameExchange = $r.NameExchange }) }
+                        'A'   { $normalizedRecords.Add([PSCustomObject]@{ Type = 'A'; IPAddress = $r.IPAddress }) }
+                        'PTR' { $normalizedRecords.Add([PSCustomObject]@{ Type = 'PTR'; NameHost = $r.NameHost }) }
+                        'TXT' { $normalizedRecords.Add([PSCustomObject]@{ Type = 'TXT'; Text = ($r.Strings -join '').Trim() }) }
                     }
                 }
-                return $normalizedRecords
+                return $normalizedRecords.ToArray()
             }
             'macOS' {
-                $res = & $InvokeDigParser -QueryName $QueryName -RecordType $RecordType
-                if ($res.Count -eq 0) { $res = & $InvokeDigParser -QueryName $QueryName -RecordType $RecordType -DnsServer '1.1.1.1' }
-                if ($res.Count -eq 0) { $res = & $InvokeDohQuery -QueryName $QueryName -RecordType $RecordType }
-                return $res
+                if ($hasDig) {
+                    $res = @(& $InvokeDigParser -QueryName $QueryName -RecordType $RecordType)
+                    if ($res.Count -eq 0) { $res = @(& $InvokeDigParser -QueryName $QueryName -RecordType $RecordType -DnsServer '1.1.1.1') }
+                    if ($res.Count -gt 0) { return $res }
+                }
+                return (& $InvokeDohQuery -QueryName $QueryName -RecordType $RecordType)
             }
             'Linux' {
-                if (Get-Command -Name 'dig' -ErrorAction SilentlyContinue) {
-                    $res = & $InvokeDigParser -QueryName $QueryName -RecordType $RecordType
-                    if ($res.Count -eq 0) { $res = & $InvokeDigParser -QueryName $QueryName -RecordType $RecordType -DnsServer '1.1.1.1' }
+                if ($hasDig) {
+                    $res = @(& $InvokeDigParser -QueryName $QueryName -RecordType $RecordType)
+                    if ($res.Count -eq 0) { $res = @(& $InvokeDigParser -QueryName $QueryName -RecordType $RecordType -DnsServer '1.1.1.1') }
                     if ($res.Count -gt 0) { return $res }
                 }
                 return (& $InvokeDohQuery -QueryName $QueryName -RecordType $RecordType)
@@ -154,7 +221,11 @@ function Get-NetworkConnection {
         }
     }
 
-    $mxRecords = @(& $InvokeDnsQuery -QueryName $domain -RecordType 'MX' | Sort-Object Preference)
+    $mxRecords = @(
+        & $InvokeDnsQuery -QueryName $domain -RecordType 'MX' |
+        Where-Object { -not [string]::IsNullOrWhiteSpace(([string]$_.NameExchange).TrimEnd('.')) } |
+        Sort-Object Preference
+    )
 
     if ($mxRecords.Count -eq 0) {
         return [PSCustomObject]@{
@@ -173,70 +244,87 @@ function Get-NetworkConnection {
         }
     }
 
-    $primaryMx = $mxRecords[0].NameExchange.TrimEnd('.').ToLower()
+    $primaryMx = ([string]$mxRecords[0].NameExchange).TrimEnd('.').ToLowerInvariant()
 
     $provider = switch -Wildcard ($primaryMx) {
-        '*.google.com'              { 'Google Mail / Workspace'; break }
-        '*.googlemail.com'          { 'Google Mail / Workspace'; break }
-        '*.protection.outlook.com'  { 'Microsoft 365 (Exchange Online)'; break }
-        '*.mail.eo.outlook.com'     { 'Microsoft 365 (Exchange Online)'; break }
-        '*.zoho.com'                { 'Zoho Mail'; break }
-        '*.zoho.eu'                 { 'Zoho Mail (EU)'; break }
-        '*.zoho.in'                 { 'Zoho Mail (IN)'; break }
-        '*.protonmail.ch'           { 'Proton Mail'; break }
-        '*.mx.cloudflare.net'       { 'Cloudflare Email Routing'; break }
-        '*.yahoodns.net'            { 'Yahoo Mail Infrastructure'; break }
-        '*.icloud.com'              { 'Apple iCloud Mail'; break }
-        '*.mimecast.com'            { 'Mimecast Secure Email Gateway'; break }
-        '*.pphosted.com'            { 'Proofpoint Email Protection'; break }
-        '*.barracudanetworks.com'   { 'Barracuda Email Security'; break }
-        '*.secureserver.net'        { 'GoDaddy / Secureserver'; break }
-        '*.yandex.net'              { 'Yandex 360 Mail'; break }
-        '*.yandex.ru'               { 'Yandex 360 Mail'; break }
-        default                     { 'Custom / Self-Hosted Mail Server' }
+        '*.google.com'             { 'Google Mail / Workspace'; break }
+        '*.googlemail.com'         { 'Google Mail / Workspace'; break }
+        '*.protection.outlook.com' { 'Microsoft 365 (Exchange Online)'; break }
+        '*.mail.eo.outlook.com'    { 'Microsoft 365 (Exchange Online)'; break }
+        '*.zoho.com'               { 'Zoho Mail'; break }
+        '*.zoho.eu'                { 'Zoho Mail (EU)'; break }
+        '*.zoho.in'                { 'Zoho Mail (IN)'; break }
+        '*.protonmail.ch'          { 'Proton Mail'; break }
+        '*.mx.cloudflare.net'      { 'Cloudflare Email Routing'; break }
+        '*.yahoodns.net'           { 'Yahoo Mail Infrastructure'; break }
+        '*.icloud.com'             { 'Apple iCloud Mail'; break }
+        '*.mimecast.com'           { 'Mimecast Secure Email Gateway'; break }
+        '*.pphosted.com'           { 'Proofpoint Email Protection'; break }
+        '*.barracudanetworks.com'  { 'Barracuda Email Security'; break }
+        '*.secureserver.net'       { 'GoDaddy / Secureserver'; break }
+        '*.yandex.net'             { 'Yandex 360 Mail'; break }
+        '*.yandex.ru'              { 'Yandex 360 Mail'; break }
+        default                    { 'Custom / Self-Hosted Mail Server' }
     }
-
 
     $primaryMxIp = $null
     $reverseDns  = $null
 
     $firstA = & $InvokeDnsQuery -QueryName $primaryMx -RecordType 'A' | Select-Object -First 1
-    if ($firstA -and $firstA.IPAddress) {
+    $parsedMxIp = $null
+    if ($firstA -and $firstA.IPAddress -and [System.Net.IPAddress]::TryParse($firstA.IPAddress, [ref]$parsedMxIp)) {
         $primaryMxIp = $firstA.IPAddress
         $firstPtr    = & $InvokeDnsQuery -QueryName $primaryMxIp -RecordType 'PTR' | Select-Object -First 1
         if ($firstPtr -and $firstPtr.NameHost) {
-            $reverseDns = $firstPtr.NameHost.TrimEnd('.').ToLower()
+            $reverseDns = ([string]$firstPtr.NameHost).TrimEnd('.').ToLowerInvariant()
         }
     }
 
-    $spfStatus = 'Missing'
-    $rootTxt   = & $InvokeDnsQuery -QueryName $domain -RecordType 'TXT'
+    $rootTxt    = & $InvokeDnsQuery -QueryName $domain -RecordType 'TXT'
+    $spfMatches = [System.Collections.Generic.List[string]]::new()
     foreach ($rec in $rootTxt) {
-        if ($rec.Text -match '^v=spf1\b') {
-            if ($rec.Text -match '-all\b') { $spfStatus = 'Present / -all' }
-            elseif ($rec.Text -match '~all\b') { $spfStatus = 'Present / ~all' }
-            elseif ($rec.Text -match '\?all\b') { $spfStatus = 'Present / ?all' }
-            elseif ($rec.Text -match '\+all\b') { $spfStatus = 'Weak / +all' }
-            elseif ($rec.Text -match '\bredirect=([^\s]+)') { $spfStatus = "Present / redirect ($($Matches[1]))" }
-            else { $spfStatus = 'Present' }
-            break
+        if ($rec.Text -match '\Av=spf1(?:\s|\z)') {
+            $spfMatches.Add($rec.Text)
         }
     }
+    $spfStatus = if ($spfMatches.Count -eq 0) {
+        'Missing'
+    }
+    elseif ($spfMatches.Count -gt 1) {
+        'Invalid / Multiple SPF (PermError)'
+    }
+    else {
+        $spfText = $spfMatches[0]
+        if ($spfText -match '(?<!\S)-all(?:\s|\z)')        { 'Present / -all' }
+        elseif ($spfText -match '(?<!\S)~all(?:\s|\z)')    { 'Present / ~all' }
+        elseif ($spfText -match '(?<!\S)\?all(?:\s|\z)')   { 'Present / ?all' }
+        elseif ($spfText -match '(?<!\S)\+?all(?:\s|\z)')  { 'Weak / +all' }
+        elseif ($spfText -match '\bredirect=([^\s]+)')     { "Present / redirect ($($Matches[1]))" }
+        else                                               { 'Present' }
+    }
 
-    $dmarcStatus = 'Missing'
-    $dmarcTxt    = & $InvokeDnsQuery -QueryName "_dmarc.$domain" -RecordType 'TXT'
+    $dmarcTxt     = & $InvokeDnsQuery -QueryName "_dmarc.$domain" -RecordType 'TXT'
+    $dmarcMatches = [System.Collections.Generic.List[string]]::new()
     foreach ($rec in $dmarcTxt) {
-        if ($rec.Text -match '^v=DMARC1\b') {
-            if ($rec.Text -match '\bp=([a-zA-Z]+)') { $dmarcStatus = "p=$($Matches[1].ToLower())" }
-            else { $dmarcStatus = 'Present' }
-            break
+        if ($rec.Text -match '\Av=DMARC1(?:\s|;|\z)') {
+            $dmarcMatches.Add($rec.Text)
         }
+    }
+    $dmarcStatus = if ($dmarcMatches.Count -eq 0) {
+        'Missing'
+    }
+    elseif ($dmarcMatches.Count -gt 1) {
+        'Invalid / Multiple DMARC'
+    }
+    else {
+        if ($dmarcMatches[0] -match '\bp=([a-zA-Z]+)') { "p=$($Matches[1].ToLowerInvariant())" }
+        else                                           { 'Present' }
     }
 
     $mtastsStatus = 'Not configured'
     $mtastsTxt    = & $InvokeDnsQuery -QueryName "_mta-sts.$domain" -RecordType 'TXT'
     foreach ($rec in $mtastsTxt) {
-        if ($rec.Text -match '^v=STSv1\b') {
+        if ($rec.Text -match '\Av=STSv1(?:\s|;|\z)') {
             $mtastsStatus = 'Enabled'
             break
         }
