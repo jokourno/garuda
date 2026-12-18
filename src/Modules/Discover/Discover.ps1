@@ -1,4 +1,5 @@
 . "$([System.IO.Path]::Combine($PSScriptRoot, 'Private', 'InternetProtocolRange.ps1'))"
+. "$([System.IO.Path]::Combine($PSScriptRoot, 'Private', 'DiscoverSummary.ps1'))"
 
 function discover {
     [CmdletBinding()]
@@ -7,118 +8,405 @@ function discover {
         [string[]]$targets
     )
 
-    $localIPs = [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() |
+    function Test-IsStrictIPv4 {
+        param([string]$Value)
+        return ($Value -match '\A(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\z')
+    }
+
+    function Test-IsValidTarget {
+        param([string]$Value)
+        if ([string]::IsNullOrWhiteSpace($Value)) { return $false }
+
+        if ($Value -match '\A[\d.]+\z') {
+            return (Test-IsStrictIPv4 -Value $Value)
+        }
+
+        if ($Value.Contains(':')) {
+            $parsedV6 = $null
+            return ([System.Net.IPAddress]::TryParse($Value, [ref]$parsedV6) -and
+                    $parsedV6.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6)
+        }
+
+        return ($Value.Length -le 253 -and
+                $Value -match '\A[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\z')
+    }
+
+    function Test-IsInternalAddress {
+        param([string]$Value)
+        $base = ($Value -split '/')[0]
+        $parsed = $null
+        if (-not [System.Net.IPAddress]::TryParse($base, [ref]$parsed)) {
+            return $false
+        }
+
+        if ([System.Net.IPAddress]::IsLoopback($parsed)) {
+            return $true
+        }
+
+        if ($parsed.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+            $b = $parsed.GetAddressBytes()
+            return (
+                ($b[0] -eq 10) -or
+                ($b[0] -eq 172 -and $b[1] -ge 16 -and $b[1] -le 31) -or
+                ($b[0] -eq 192 -and $b[1] -eq 168) -or
+                ($b[0] -eq 169 -and $b[1] -eq 254) -or
+                ($b[0] -eq 100 -and $b[1] -ge 64 -and $b[1] -le 127)
+            )
+        }
+
+        return $parsed.IsIPv6LinkLocal
+    }
+
+    function Get-NeighborTable {
+        $table = [hashtable]::new([System.StringComparer]::OrdinalIgnoreCase)
+
+        if ($IsWindows -and (Get-Command Get-NetNeighbor -ErrorAction SilentlyContinue)) {
+            $neighbors = Get-NetNeighbor -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+                Where-Object {
+                    $_.State -notin @('Unreachable', 'Incomplete') -and
+                    -not [string]::IsNullOrWhiteSpace($_.LinkLayerAddress) -and
+                    $_.LinkLayerAddress -notin @('00-00-00-00-00-00', '00:00:00:00:00:00')
+                }
+            foreach ($entry in $neighbors) {
+                $table[$entry.IPAddress] = $entry.LinkLayerAddress
+            }
+        }
+        elseif ($IsLinux -and (Get-Command ip -ErrorAction SilentlyContinue)) {
+            foreach ($line in (ip neigh show 2>$null)) {
+                if ($line -match '\A(?<ip>\d{1,3}(?:\.\d{1,3}){3})\s+.*?\blladdr\s+(?<mac>(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2})\b') {
+                    $mac = $matches['mac']
+                    if ($mac -notmatch '\A(?:00[:-]){5}00\z') {
+                        $table[$matches['ip']] = $mac
+                    }
+                }
+            }
+        }
+        elseif ($IsMacOS -and (Get-Command arp -ErrorAction SilentlyContinue)) {
+            foreach ($line in (arp -an 2>$null)) {
+                if ($line -match '\((?<ip>\d{1,3}(?:\.\d{1,3}){3})\)\s+at\s+(?<mac>[0-9a-fA-F]{1,2}(?::[0-9a-fA-F]{1,2}){5})\b') {
+                    $normalizedMac = (($matches['mac'] -split ':') | ForEach-Object { $_.PadLeft(2, '0') }) -join ':'
+                    if ($normalizedMac -ne '00:00:00:00:00:00') {
+                        $table[$matches['ip']] = $normalizedMac
+                    }
+                }
+            }
+        }
+
+        return $table
+    }
+
+    function Test-TcpFallback {
+        param(
+            [string]$Address,
+            [int[]]$Ports = @(443, 80),
+            [int]$TimeoutMs = 1000
+        )
+
+        $tcpEntries = [System.Collections.Generic.List[hashtable]]::new($Ports.Count)
+        $stopwatch  = [System.Diagnostics.Stopwatch]::StartNew()
+        try {
+            foreach ($port in $Ports) {
+                $client = [System.Net.Sockets.TcpClient]::new()
+                try {
+                    $ar = $client.BeginConnect($Address, $port, $null, $null)
+                    $tcpEntries.Add(@{
+                        Port   = $port
+                        Client = $client
+                        AR     = $ar
+                        Handle = $ar.AsyncWaitHandle
+                    })
+                }
+                catch [System.Net.Sockets.SocketException], [System.ArgumentException] {
+                    $client.Dispose()
+                    Write-Debug "TCP init failed for ${Address}:${port} - $($_.Exception.Message)"
+                }
+            }
+
+            while ($tcpEntries.Count -gt 0) {
+                $remaining = $TimeoutMs - [int]$stopwatch.ElapsedMilliseconds
+                if ($remaining -le 0) { break }
+
+                $idx = if ($tcpEntries.Count -eq 1) {
+                    if ($tcpEntries[0].Handle.WaitOne($remaining)) { 0 } else { [System.Threading.WaitHandle]::WaitTimeout }
+                }
+                else {
+                    [System.Threading.WaitHandle[]]$handles = [System.Threading.WaitHandle[]]::new($tcpEntries.Count)
+                    for ($h = 0; $h -lt $tcpEntries.Count; $h++) {
+                        $handles[$h] = $tcpEntries[$h].Handle
+                    }
+                    [System.Threading.WaitHandle]::WaitAny($handles, $remaining)
+                }
+
+                if ($idx -eq [System.Threading.WaitHandle]::WaitTimeout) { break }
+
+                $done = $tcpEntries[$idx]
+                $tcpEntries.RemoveAt($idx)
+                try {
+                    if ($done.Client.Connected) {
+                        $done.Client.EndConnect($done.AR)
+                        return "TCP/$($done.Port)"
+                    }
+                }
+                catch [System.Net.Sockets.SocketException] {
+                    Write-Debug "TCP connect failed for ${Address}:$($done.Port) - $($_.Exception.Message)"
+                }
+                finally {
+                    $done.Client.Dispose()
+                    if ($null -ne $done.Handle) { $done.Handle.Dispose() }
+                }
+            }
+        }
+        finally {
+            $stopwatch.Stop()
+            foreach ($entry in $tcpEntries) {
+                if ($null -ne $entry.Client) { $entry.Client.Dispose() }
+                if ($null -ne $entry.Handle) { $entry.Handle.Dispose() }
+            }
+        }
+
+        return "None"
+    }
+
+    function Set-DtoProtocol {
+        param(
+            $Dto,
+            [string]$Method
+        )
+        if ($Method -match '\AICMP \(TTL:(\d+|\?)\)\z') {
+            $Dto.Protocol = "ICMP"
+            if ($matches[1] -ne '?') {
+                $Dto.TTL = [int]$matches[1]
+            }
+        }
+        else {
+            $Dto.Protocol = $Method
+        }
+    }
+
+    $getIpSortKey = {
+        param([string]$Address)
+        $parsed = $null
+        if ([System.Net.IPAddress]::TryParse($Address, [ref]$parsed) -and
+            $parsed.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+            $b = $parsed.GetAddressBytes()
+            return [uint64](
+                ([uint64]$b[0] -shl 24) -bor
+                ([uint64]$b[1] -shl 16) -bor
+                ([uint64]$b[2] -shl 8) -bor
+                [uint64]$b[3]
+            )
+        }
+        return [uint64]::MaxValue
+    }
+
+    $cleanTargets = @($targets | ForEach-Object { if ($null -ne $_) { $_.Trim() } } | Where-Object { $_ })
+    if ($cleanTargets.Count -eq 0) {
+        Write-Host "`n[*] Conclusion: Tidak ada target valid yang diberikan untuk pemindaian." @Cha
+        return
+    }
+
+    $localIPs = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() |
         Where-Object { $_.OperationalStatus -eq 'Up' -and $_.NetworkInterfaceType -ne 'Loopback' } |
         ForEach-Object { $_.GetIPProperties().UnicastAddresses } |
-        Where-Object { $_.Address.AddressFamily -eq 'InterNetwork' } |
-        ForEach-Object { $_.Address.ToString() }
+        Where-Object { $_.Address.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork } |
+        ForEach-Object { [void]$localIPs.Add($_.Address.ToString()) }
 
-    $hostResults = [System.Collections.ArrayList]::new()
-    $showMac = $false
-    $runClassification = $false
+    $hostResults          = [System.Collections.ArrayList]::new()
+    $addedHosts           = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $reachableTargets     = [System.Collections.Concurrent.ConcurrentDictionary[string, string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $showMac              = $false
+    $runClassification    = $false
+    $askedInternalOptions = $false
 
-    $reachableTargets = [System.Collections.Concurrent.ConcurrentDictionary[string, string]]::new()
-
-    foreach ($target in $targets) {
+    foreach ($target in $cleanTargets) {
         if ($target -match "/") {
-            $ipRange = internetProtocolRange -subnet $target
+            $ipRange    = @(internetProtocolRange -Subnet $target)
+            $pendingIps = @($ipRange | Where-Object { -not $reachableTargets.ContainsKey($_) })
 
-            $ipRange | ForEach-Object -Parallel {
-                $ip = $_
-                $localResult = $using:reachableTargets
-                $method = "None"
+            if ($pendingIps.Count -gt 0) {
+                $totalPending = $pendingIps.Count
+                $progressStep = [Math]::Max(1, [int]($totalPending / 100))
+                $doneCount    = 0
 
-                Write-Progress -Activity "Checking if $ip is reachable"
-                $pingSender = [System.Net.NetworkInformation.Ping]::new()
-                
                 try {
-                    for ($i = 0; $i -lt 2; $i++) {
-                        $reply = $pingSender.Send($ip, 1000)
-                        if ($reply.Status -eq [System.Net.NetworkInformation.IPStatus]::Success) {
-                            $ttl = if ($null -ne $reply.Options) { $reply.Options.Ttl } else { $null }
-                            
-                            if ($null -eq $ttl) {
-                                $pingOut = ping -c 1 -W 1 $ip 2>$null | Out-String
-                                if ($pingOut -match 'ttl=(\d+)') {
-                                    $ttl = $matches[1]
-                                } else {
-                                    $ttl = "?"
+                    $pendingIps | ForEach-Object -Parallel {
+                        $ip = $_
+                        $localResult = $using:reachableTargets
+                        $method = "None"
+                        $pingSender = $null
+
+                        try {
+                            $pingSender = [System.Net.NetworkInformation.Ping]::new()
+                            for ($i = 0; $i -lt 2; $i++) {
+                                $reply = $pingSender.Send($ip, 1000)
+                                if ($reply.Status -eq [System.Net.NetworkInformation.IPStatus]::Success) {
+                                    $ttl = if ($null -ne $reply.Options -and $reply.Options.Ttl -gt 0) { $reply.Options.Ttl } else { $null }
+
+                                    if ($null -eq $ttl) {
+                                        $pingOut = if ($IsWindows) {
+                                            ping -n 1 -w 1000 $ip 2>$null | Out-String
+                                        }
+                                        elseif ($IsMacOS) {
+                                            ping -c 1 -W 1000 $ip 2>$null | Out-String
+                                        }
+                                        else {
+                                            ping -c 1 -W 1 $ip 2>$null | Out-String
+                                        }
+
+                                        if ($pingOut -match 'ttl=(\d+)') {
+                                            $ttl = $matches[1]
+                                        }
+                                        else {
+                                            $ttl = "?"
+                                        }
+                                    }
+
+                                    $method = "ICMP (TTL:$ttl)"
+                                    break
                                 }
                             }
-
-                            $method = "ICMP (TTL:$ttl)"
-                            break
                         }
-                    }
-                } catch { } finally { $pingSender.Dispose() }
+                        catch [System.Net.NetworkInformation.PingException],
+                              [System.Net.Sockets.SocketException],
+                              [System.ComponentModel.Win32Exception] {
+                            Write-Debug "ICMP failed for $ip - $($_.Exception.Message)"
+                        }
+                        finally {
+                            if ($null -ne $pingSender) { $pingSender.Dispose() }
+                        }
 
-                if ($method -eq "None") {
-                    foreach ($port in @(443, 80)) {
-                        $tcpClient = [System.Net.Sockets.TcpClient]::new()
-                        try {
-                            $connectResult = $tcpClient.BeginConnect($ip, $port, $null, $null)
-                            $success = $connectResult.AsyncWaitHandle.WaitOne(1000, $true)
-                            if ($success -and $tcpClient.Connected) {
-                                $tcpClient.EndConnect($connectResult)
-                                $method = "TCP/$port"
-                                break
+                        if ($method -eq "None") {
+                            $tcpEntries = [System.Collections.Generic.List[hashtable]]::new(2)
+                            $stopwatch  = [System.Diagnostics.Stopwatch]::StartNew()
+                            try {
+                                foreach ($port in @(443, 80)) {
+                                    $tcpClient = [System.Net.Sockets.TcpClient]::new()
+                                    try {
+                                        $ar = $tcpClient.BeginConnect($ip, $port, $null, $null)
+                                        $tcpEntries.Add(@{
+                                            Port   = $port
+                                            Client = $tcpClient
+                                            AR     = $ar
+                                            Handle = $ar.AsyncWaitHandle
+                                        })
+                                    }
+                                    catch [System.Net.Sockets.SocketException], [System.ArgumentException] {
+                                        $tcpClient.Dispose()
+                                        Write-Debug "TCP init failed for ${ip}:${port} - $($_.Exception.Message)"
+                                    }
+                                }
+
+                                while ($tcpEntries.Count -gt 0) {
+                                    $remaining = 1000 - [int]$stopwatch.ElapsedMilliseconds
+                                    if ($remaining -le 0) { break }
+
+                                    $idx = if ($tcpEntries.Count -eq 1) {
+                                        if ($tcpEntries[0].Handle.WaitOne($remaining)) { 0 } else { [System.Threading.WaitHandle]::WaitTimeout }
+                                    }
+                                    else {
+                                        [System.Threading.WaitHandle[]]$handles = [System.Threading.WaitHandle[]]::new($tcpEntries.Count)
+                                        for ($h = 0; $h -lt $tcpEntries.Count; $h++) {
+                                            $handles[$h] = $tcpEntries[$h].Handle
+                                        }
+                                        [System.Threading.WaitHandle]::WaitAny($handles, $remaining)
+                                    }
+
+                                    if ($idx -eq [System.Threading.WaitHandle]::WaitTimeout) { break }
+
+                                    $done = $tcpEntries[$idx]
+                                    $tcpEntries.RemoveAt($idx)
+                                    try {
+                                        if ($done.Client.Connected) {
+                                            $done.Client.EndConnect($done.AR)
+                                            $method = "TCP/$($done.Port)"
+                                            break
+                                        }
+                                    }
+                                    catch [System.Net.Sockets.SocketException] {
+                                        Write-Debug "TCP connect failed for ${ip}:$($done.Port) - $($_.Exception.Message)"
+                                    }
+                                    finally {
+                                        $done.Client.Dispose()
+                                        if ($null -ne $done.Handle) { $done.Handle.Dispose() }
+                                    }
+                                }
                             }
-                        } catch {} finally {
-                            $tcpClient.Close()
-                            $tcpClient.Dispose()
+                            finally {
+                                $stopwatch.Stop()
+                                foreach ($entry in $tcpEntries) {
+                                    if ($null -ne $entry.Client) { $entry.Client.Dispose() }
+                                    if ($null -ne $entry.Handle) { $entry.Handle.Dispose() }
+                                }
+                            }
+                        }
+
+                        $localResult[$ip] = $method
+                        $true
+                    } @ThrottleCreat | ForEach-Object {
+                        $doneCount++
+                        if (($doneCount % $progressStep -eq 0) -or $doneCount -eq $totalPending) {
+                            $pct = [int](($doneCount / $totalPending) * 100)
+                            Write-Progress -Activity "Discovering hosts in $target" -Status "$doneCount / $totalPending checked" -PercentComplete $pct
                         }
                     }
                 }
-                $localResult[$ip] = $method
-            } @ThrottleCreat
+                finally {
+                    Write-Progress -Activity "Discovering hosts in $target" -Completed
+                }
+            }
 
-            $reachableCount = 0
+            $reachableCount   = 0
+            $isInternalSubnet = Test-IsInternalAddress -Value $target
 
-            if ($target -match '^(10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|192\.168\.)') {
+            if ($isInternalSubnet -and -not $askedInternalOptions) {
                 $hasReachable = $false
-                foreach ($ip in $ipRange) { 
-                    if ($reachableTargets.ContainsKey($ip) -and $reachableTargets[$ip] -ne "None") { $hasReachable = $true; break } 
+                foreach ($ip in $ipRange) {
+                    if ($reachableTargets.ContainsKey($ip) -and $reachableTargets[$ip] -ne "None") {
+                        $hasReachable = $true
+                        break
+                    }
                 }
                 if ($hasReachable) {
                     Write-Host " [*] Internal IP Detected ($target)." @Cha
                     if ((Read-Host " [*] Show MAC Address? (Y/N)") -match '^[Yy]') { $showMac = $true }
                     if ((Read-Host " [*] Discover Switch & Router / Device OS? (Y/N)") -match '^[Yy]') { $runClassification = $true }
+                    $askedInternalOptions = $true
                 }
             }
 
-            foreach ($ip in $ipRange | Sort-Object) {
+            $neighborTable = if ($isInternalSubnet -and ($showMac -or $runClassification)) {
+                Get-NeighborTable
+            }
+            else {
+                $null
+            }
+
+            foreach ($ip in $ipRange) {
                 $detectedMethod = $reachableTargets[$ip]
                 if ($detectedMethod -ne "None") {
+                    $reachableCount++
+                    if (-not $addedHosts.Add($ip)) { continue }
+
                     $dto = [HostResult]::new($ip)
                     $dto.IsReachable = $true
-                    
-                    if ($detectedMethod -match 'ICMP \(TTL:(\d+)\)') {
-                        $dto.Protocol = "ICMP"
-                        $dto.TTL = [int]$matches[1]
-                    } else {
-                        $dto.Protocol = $detectedMethod
-                    }
+                    Set-DtoProtocol -Dto $dto -Method $detectedMethod
 
                     if ($showMac -or $runClassification) {
-                        $macResult = $null
-                        if ($IsWindows -and (Get-Command Get-NetNeighbor -ErrorAction SilentlyContinue)) {
-                            $macResult = (Get-NetNeighbor -IPAddress $ip -ErrorAction SilentlyContinue | Select-Object -First 1).LinkLayerAddress
-                        } elseif ($IsLinux -and (Get-Command ip -ErrorAction SilentlyContinue)) {
-                            $arpLine = ip neigh show $ip 2>$null | Out-String
-                            if ($arpLine -match '([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}') {
-                                $macResult = $matches[0]
-                            }
+                        $macResult = if ($null -ne $neighborTable -and $neighborTable.ContainsKey($ip)) {
+                            $neighborTable[$ip]
+                        }
+                        else {
+                            $null
                         }
                         $dto.MACAddress = if ($macResult) { $macResult } else { "N/A" }
                     }
-                    
+
                     if ($runClassification) {
-                        $isLocal = $localIPs -contains $ip
-                        $dto.InferClassification($isLocal)
+                        $dto.InferClassification($localIPs.Contains($ip))
                     }
 
                     [void]$hostResults.Add($dto)
-                    $reachableCount++
                 }
             }
 
@@ -129,99 +417,116 @@ function discover {
             }
         }
         else {
+            if (-not (Test-IsValidTarget -Value $target)) {
+                Write-Host "$target is not reachable" @Cha
+                $reachableTargets[$target] = "None"
+                continue
+            }
+
+            $resolvedIp = $null
             $method = "None"
-            $pingSingle = [System.Net.NetworkInformation.Ping]::new()
-            
-            try {
-                for ($i = 0; $i -lt 2; $i++) {
-                    $reply = $pingSingle.Send($target, 1000)
-                    if ($reply.Status -eq [System.Net.NetworkInformation.IPStatus]::Success) {
-                        $ttl = if ($null -ne $reply.Options) { $reply.Options.Ttl } else { $null }
 
-                        if ($null -eq $ttl) {
-                            $pingOut = ping -c 1 -W 1 $target 2>$null | Out-String
-                            if ($pingOut -match 'ttl=(\d+)') {
-                                $ttl = $matches[1]
-                            } else {
-                                $ttl = "?"
+            if ($reachableTargets.ContainsKey($target)) {
+                $method = $reachableTargets[$target]
+            }
+            else {
+                $pingSingle = $null
+                try {
+                    $pingSingle = [System.Net.NetworkInformation.Ping]::new()
+                    for ($i = 0; $i -lt 2; $i++) {
+                        $reply = $pingSingle.Send($target, 1000)
+                        if ($reply.Status -eq [System.Net.NetworkInformation.IPStatus]::Success) {
+                            if ($null -ne $reply.Address -and $reply.Address.ToString() -ne '0.0.0.0') {
+                                $resolvedIp = $reply.Address.ToString()
                             }
-                        }
 
-                        $method = "ICMP (TTL:$ttl)"
-                        break
-                    }
-                }
-            } catch { } finally { $pingSingle.Dispose() }
-            
-            if ($method -eq "None") {
-                Write-Host " [*] Layer ICMP possible blocked for $target." @Cha
-                Write-Host " [*] Attempting Layer 4 (TCP)..." @Inc
+                            $ttl = if ($null -ne $reply.Options -and $reply.Options.Ttl -gt 0) { $reply.Options.Ttl } else { $null }
 
-                foreach ($port in @(443, 80)) {
-                    $tcpClientSingle = [System.Net.Sockets.TcpClient]::new()
-                    try {
-                        $connectResult = $tcpClientSingle.BeginConnect($target, $port, $null, $null)
-                        $success = $connectResult.AsyncWaitHandle.WaitOne(1000, $true)
-                        if ($success -and $tcpClientSingle.Connected) {
-                            $tcpClientSingle.EndConnect($connectResult) 
-                            $method = "TCP/$port"
+                            if ($null -eq $ttl) {
+                                $pingOut = if ($IsWindows) {
+                                    ping -n 1 -w 1000 $target 2>$null | Out-String
+                                }
+                                elseif ($IsMacOS) {
+                                    ping -c 1 -W 1000 $target 2>$null | Out-String
+                                }
+                                else {
+                                    ping -c 1 -W 1 $target 2>$null | Out-String
+                                }
+
+                                if ($pingOut -match 'ttl=(\d+)') {
+                                    $ttl = $matches[1]
+                                }
+                                else {
+                                    $ttl = "?"
+                                }
+                            }
+
+                            $method = "ICMP (TTL:$ttl)"
                             break
                         }
-                    } catch {} finally {
-                        $tcpClientSingle.Close()
-                        $tcpClientSingle.Dispose()
                     }
                 }
+                catch [System.Net.NetworkInformation.PingException],
+                      [System.Net.Sockets.SocketException],
+                      [System.ComponentModel.Win32Exception] {
+                    Write-Debug "ICMP failed for $target - $($_.Exception.Message)"
+                }
+                finally {
+                    if ($null -ne $pingSingle) { $pingSingle.Dispose() }
+                }
+
+                if ($method -eq "None") {
+                    Write-Host " [*] Layer ICMP possible blocked for $target." @Cha
+                    Write-Host " [*] Attempting Layer 4 (TCP)..." @Inc
+                    $method = Test-TcpFallback -Address $target -Ports @(443, 80) -TimeoutMs 1000
+                }
+
+                $reachableTargets[$target] = $method
             }
 
             if ($method -ne "None") {
-                if ($target -match '^(10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|192\.168\.)') {
+                $lookupIp         = if ($resolvedIp) { $resolvedIp } else { $target }
+                $isInternalSingle = Test-IsInternalAddress -Value $lookupIp
+
+                if ($isInternalSingle -and -not $askedInternalOptions) {
                     Write-Host " [*] Internal IP Detected ($target)." @Cha
                     if ((Read-Host " [*] Show MAC Address? (Y/N)") -match '^[Yy]') { $showMac = $true }
                     if ((Read-Host " [*] Discover Switch & Router / Device OS? (Y/N)") -match '^[Yy]') { $runClassification = $true }
+                    $askedInternalOptions = $true
                 }
 
-                $dto = [HostResult]::new($target)
-                $dto.IsReachable = $true
-                
-                if ($method -match 'ICMP \(TTL:(\d+)\)') {
-                    $dto.Protocol = "ICMP"
-                    $dto.TTL = [int]$matches[1]
-                } else {
-                    $dto.Protocol = $method
-                }
+                if ($addedHosts.Add($target)) {
+                    $dto = [HostResult]::new($target)
+                    $dto.IsReachable = $true
+                    Set-DtoProtocol -Dto $dto -Method $method
 
-                if ($showMac -or $runClassification) { 
-                    $macResult = $null
-                    if ($IsWindows -and (Get-Command Get-NetNeighbor -ErrorAction SilentlyContinue)) {
-                        $macResult = (Get-NetNeighbor -IPAddress $target -ErrorAction SilentlyContinue | Select-Object -First 1).LinkLayerAddress
-                    } elseif ($IsLinux -and (Get-Command ip -ErrorAction SilentlyContinue)) {
-                        $arpLine = ip neigh show $target 2>$null | Out-String
-                        if ($arpLine -match '([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}') {
-                            $macResult = $matches[0]
+                    if ($showMac -or $runClassification) {
+                        $macResult = $null
+                        if ($isInternalSingle) {
+                            $neighborTable = Get-NeighborTable
+                            if ($neighborTable.ContainsKey($lookupIp)) {
+                                $macResult = $neighborTable[$lookupIp]
+                            }
                         }
+                        $dto.MACAddress = if ($macResult) { $macResult } else { "N/A" }
                     }
-                    $dto.MACAddress = if ($macResult) { $macResult } else { "N/A" }
-                }
 
-                if ($runClassification) {
-                    $isLocal = $localIPs -contains $target
-                    $dto.InferClassification($isLocal)
-                }
+                    if ($runClassification) {
+                        $dto.InferClassification($localIPs.Contains($lookupIp))
+                    }
 
-                [void]$hostResults.Add($dto)
-                $reachableTargets[$target] = $method 
+                    [void]$hostResults.Add($dto)
+                }
             }
             else {
                 Write-Host "$target is not reachable" @Cha
-                $reachableTargets[$target] = "None"
             }
         }
     }
 
     if ($VerbosePreference -ne 'SilentlyContinue') {
         Write-Host "`nReachable Hosts:" @Net
-        foreach ($ip in $reachableTargets.Keys | Sort-Object) {
+        foreach ($ip in ($reachableTargets.Keys | Sort-Object -Property { & $getIpSortKey $_ }, { $_ })) {
             if ($reachableTargets[$ip] -ne "None") {
                 Write-Host " - $ip ($($reachableTargets[$ip]))"
             }
@@ -230,27 +535,8 @@ function discover {
 
     hostResultTable -Results $hostResults -ShowMac $showMac -ShowClassification $runClassification
 
-    # ==========================================================
-    # Konklusi Dinamis Satu Paragraf (Network Discovery Summary)
-    # ==========================================================
-    $getClassValue = {
-        param($obj)
-        foreach ($propName in @('InferredClassification', 'Classification', 'DeviceType', 'OS', 'Category', 'Role')) {
-            $prop = $obj.PSObject.Properties[$propName]
-            if ($null -ne $prop -and -not [string]::IsNullOrWhiteSpace([string]$prop.Value)) {
-                return ([string]$prop.Value).Trim()
-            }
-        }
-        return $null
-    }
-
-    $totalScannedCount   = $reachableTargets.Count
-    $totalReachableCount = $hostResults.Count
-    $hasSubnetTarget     = ($targets | Where-Object { $_ -match '/' }).Count -gt 0
-    $isSingleTargetScan  = ($targets.Count -eq 1) -and (-not $hasSubnetTarget)
-
-    $internalTargetList = @($targets | Where-Object { $_ -match '^(10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|192\.168\.)' })
-    $publicTargetList   = @($targets | Where-Object { $_ -notmatch '^(10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|192\.168\.)' })
+    $internalTargetList = @($cleanTargets | Where-Object { Test-IsInternalAddress -Value $_ })
+    $publicTargetList   = @($cleanTargets | Where-Object { -not (Test-IsInternalAddress -Value $_) })
 
     $scopeSegmentText = if ($internalTargetList.Count -gt 0 -and $publicTargetList.Count -eq 0) {
         "internal"
@@ -262,201 +548,16 @@ function discover {
         "campuran (internal dan publik)"
     }
 
-    $targetDescriptor = if ($targets.Count -eq 1) {
-        if ($hasSubnetTarget) {
-            "subnet $scopeSegmentText $($targets[0])"
-        }
-        else {
-            "target $scopeSegmentText $($targets[0])"
-        }
+    $summaryParams = @{
+        Targets           = $cleanTargets
+        HostResults       = $hostResults
+        TotalScannedCount = $reachableTargets.Count
+        ScopeSegment      = $scopeSegmentText
+        LocalIPs          = @($localIPs)
+        ShowMac           = $showMac
+        RunClassification = $runClassification
     }
-    else {
-        "$($targets.Count) cakupan target $scopeSegmentText ($($targets -join ', '))"
-    }
-
-    if ($totalReachableCount -eq 0) {
-        $mitigationUnreachable = if ($scopeSegmentText -eq "internal") {
-            "sehingga kemungkinan segmen jaringan atau host tersebut dalam kondisi tidak aktif, terisolasi oleh aturan VLAN/firewall lokal, atau tidak memiliki rute balik ke mesin pemindai."
-        }
-        else {
-            "sehingga kemungkinan host sedang tidak aktif, dilindungi kebijakan firewall perimeter yang memblokir ICMP serta port web standar, atau tidak dapat dijangkau dari jalur jaringan saat ini."
-        }
-
-        $conclusionParagraph = "Pemindaian terhadap $targetDescriptor tidak menemukan satu pun host yang merespons baik melalui pemeriksaan Layer 3 ICMP maupun fallback Layer 4 TCP (port 80/443) dari total $totalScannedCount alamat yang diperiksa, $mitigationUnreachable"
-    }
-    else {
-        # Pisahkan alamat Broadcast dari perangkat aktif unicast
-        $broadcastHosts = @($hostResults | Where-Object {
-            (($_.MACAddress -replace ':', '-') -eq 'FF-FF-FF-FF-FF-FF') -or ((& $getClassValue $_) -eq 'Broadcast')
-        })
-        $activeDevices = @($hostResults | Where-Object {
-            (($_.MACAddress -replace ':', '-') -ne 'FF-FF-FF-FF-FF-FF') -and ((& $getClassValue $_) -ne 'Broadcast')
-        })
-
-        $discoveredCountPhrase = if ($broadcastHosts.Count -gt 0) {
-            if ($activeDevices.Count -gt 0) {
-                "$($activeDevices.Count) perangkat aktif (serta $($broadcastHosts.Count) alamat Broadcast)"
-            }
-            else {
-                "$($broadcastHosts.Count) alamat Broadcast tanpa respons perangkat unicast"
-            }
-        }
-        else {
-            "$($activeDevices.Count) host aktif"
-        }
-
-        $icmpHosts = @($hostResults | Where-Object { $_.Protocol -eq 'ICMP' })
-        $tcpHosts  = @($hostResults | Where-Object { $_.Protocol -like 'TCP*' })
-
-        $tcpPortSummary = if ($tcpHosts.Count -gt 0) {
-            $groupedPorts = $tcpHosts | Group-Object -Property Protocol | Sort-Object Count -Descending | ForEach-Object {
-                if ($tcpHosts.Count -gt 1) { "$($_.Name) ($($_.Count))" } else { $_.Name }
-            }
-            $groupedPorts -join ", "
-        }
-        else {
-            ""
-        }
-
-        # Susun rincian lapisan protokol (ICMP vs TCP Fallback)
-        $protocolDetailText = if ($isSingleTargetScan) {
-            $singleItem = $hostResults[0]
-            if ($singleItem.Protocol -eq 'ICMP') {
-                $ttlNote = if ($singleItem.TTL) { " (TTL: $($singleItem.TTL))" } else { "" }
-                "merespons melalui pemeriksaan Layer 3 ICMP$ttlNote"
-            }
-            else {
-                "merespons melalui jalur fallback Layer 4 $($singleItem.Protocol) setelah pemeriksaan ICMP tidak mendapatkan balasan (mengindikasikan adanya penyaringan trafik ping oleh firewall host)"
-            }
-        }
-        else {
-            if ($icmpHosts.Count -gt 0 -and $tcpHosts.Count -gt 0) {
-                "terdiri atas $($icmpHosts.Count) host yang merespons melalui ICMP dan $($tcpHosts.Count) host melalui fallback $tcpPortSummary (mengindikasikan adanya penyaringan ICMP oleh firewall lokal)"
-            }
-            elseif ($icmpHosts.Count -gt 0) {
-                "seluruhnya merespons normal melalui pemeriksaan Layer 3 ICMP"
-            }
-            else {
-                "seluruhnya terdeteksi melalui jalur fallback Layer 4 $tcpPortSummary karena pemeriksaan Layer 3 ICMP tidak mendapatkan respons"
-            }
-        }
-
-        # Susun konteks Layer 2 (MAC Address + pengecualian Local Host) jika diaktifkan
-        $macContextText = ""
-        if ($showMac -and $activeDevices.Count -gt 0) {
-            $isLocalSelfClosure = {
-                param($h)
-                $cls = & $getClassValue $h
-                $ipVal = if ($h.PSObject.Properties['IPAddress']) { $h.IPAddress } elseif ($h.PSObject.Properties['IP']) { $h.IP } else { $null }
-                return ($cls -like 'Local Host*') -or ($null -ne $ipVal -and ($localIPs -contains $ipVal))
-            }
-
-            $unicastMacHosts = @($activeDevices | Where-Object {
-                -not [string]::IsNullOrWhiteSpace($_.MACAddress) -and
-                $_.MACAddress -ne 'N/A' -and
-                (($_.MACAddress -replace ':', '-') -ne 'FF-FF-FF-FF-FF-FF')
-            })
-            $localSelfHosts = @($activeDevices | Where-Object {
-                (& $isLocalSelfClosure $_) -and
-                ([string]::IsNullOrWhiteSpace($_.MACAddress) -or $_.MACAddress -eq 'N/A')
-            })
-
-            if ($isSingleTargetScan) {
-                $singleItem = $activeDevices[0]
-                $singleMac  = $singleItem.MACAddress
-                if (& $isLocalSelfClosure $singleItem) {
-                    $macContextText = ", yang merupakan perangkat lokal ini sendiri (Local Host) pada segmen Layer 2"
-                }
-                elseif (-not [string]::IsNullOrWhiteSpace($singleMac) -and $singleMac -ne 'N/A') {
-                    $macContextText = ", dengan alamat MAC $singleMac terdeteksi yang mengonfirmasi host berada dalam segmen Layer 2 lokal yang sama"
-                }
-                else {
-                    $macContextText = ", dengan alamat MAC tidak tercatat di tabel ARP lokal (menandakan akses melewati router/hop Layer 3)"
-                }
-            }
-            else {
-                $totalLayer2Local = $unicastMacHosts.Count + $localSelfHosts.Count
-                if ($localSelfHosts.Count -gt 0) {
-                    if ($totalLayer2Local -eq $activeDevices.Count) {
-                        $macContextText = ", dengan seluruh perangkat (termasuk Local Host) terkonfirmasi berada dalam segmen Layer 2 lokal yang sama"
-                    }
-                    else {
-                        $macContextText = ", dengan $totalLayer2Local perangkat (termasuk Local Host) terkonfirmasi berada dalam segmen Layer 2 lokal yang sama"
-                    }
-                }
-                elseif ($unicastMacHosts.Count -eq $activeDevices.Count) {
-                    $macContextText = ", dengan seluruh alamat MAC berhasil dipetakan pada segmen broadcast Layer 2 lokal"
-                }
-                elseif ($unicastMacHosts.Count -gt 0) {
-                    $macContextText = ", dengan $($unicastMacHosts.Count) dari $($activeDevices.Count) perangkat terdeteksi alamat MAC-nya dalam segmen Layer 2 lokal"
-                }
-                else {
-                    $macContextText = ", tanpa resolusi alamat MAC lokal karena seluruh target berada di balik rute Layer 3"
-                }
-            }
-        }
-
-        # Susun ringkasan Inferred Classification jika diaktifkan
-        $classificationContextText = ""
-        if ($runClassification -and $activeDevices.Count -gt 0) {
-            $classCounts = @{}
-            foreach ($item in $activeDevices) {
-                $classVal = & $getClassValue $item
-                if (-not [string]::IsNullOrWhiteSpace($classVal) -and $classVal -notin @('Unknown', 'N/A', '-', 'Broadcast')) {
-                    if (-not $classCounts.ContainsKey($classVal)) { $classCounts[$classVal] = 0 }
-                    $classCounts[$classVal]++
-                }
-            }
-
-            if ($classCounts.Count -gt 0) {
-                if ($isSingleTargetScan) {
-                    $singleClass = ($classCounts.Keys | Select-Object -First 1)
-                    $classificationContextText = ", dan terklasifikasi sebagai $singleClass"
-                }
-                else {
-                    $classItems = @($classCounts.GetEnumerator() | Sort-Object Value -Descending | ForEach-Object {
-                        "$($_.Value) $($_.Key)"
-                    })
-                    $classJoined = if ($classItems.Count -eq 1) {
-                        $classItems[0]
-                    }
-                    elseif ($classItems.Count -eq 2) {
-                        "$($classItems[0]) dan $($classItems[1])"
-                    }
-                    else {
-                        "$($classItems[0..($classItems.Count - 2)] -join ', '), dan $($classItems[-1])"
-                    }
-                    $classificationContextText = ", serta komposisi perangkat mencakup $classJoined"
-                }
-            }
-        }
-
-        # Susun rekomendasi tindak lanjut berdasarkan segmen & temuan protokol
-        $mitigationActionText = if ($scopeSegmentText -eq "internal") {
-            if ($isSingleTargetScan) {
-                "sehingga konektivitas dasar menuju host tersebut dinyatakan aktif dan pemeriksaan lanjutan dapat difokuskan pada verifikasi layanan spesifik atau kesesuaian aset internal."
-            }
-            elseif ($tcpHosts.Count -gt 0) {
-                "sehingga disarankan untuk mencocokkan seluruh perangkat aktif dengan inventaris aset resmi (asset baseline) serta memverifikasi kebijakan firewall pada host yang memblokir ICMP."
-            }
-            else {
-                "sehingga disarankan untuk mencocokkan daftar perangkat aktif tersebut dengan inventaris aset resmi guna memastikan tidak terdapat perangkat tidak dikenal pada segmen jaringan."
-            }
-        }
-        elseif ($scopeSegmentText -eq "publik") {
-            "sehingga disarankan untuk memverifikasi kelayakan eksposur layanan pada perimeter serta meninjau reputasi alamat IP apabila tidak termasuk dalam daftar aset resmi."
-        }
-        else {
-            "sehingga disarankan untuk memverifikasi daftar host internal terhadap inventaris aset resmi sekaligus mengaudit eksposur layanan pada target publik yang terdeteksi aktif."
-        }
-
-        if ($isSingleTargetScan) {
-            $conclusionParagraph = "Pemindaian terhadap $targetDescriptor mengonfirmasi bahwa host dalam status aktif dan $protocolDetailText$macContextText$classificationContextText, $mitigationActionText"
-        }
-        else {
-            $conclusionParagraph = "Pemindaian terhadap $targetDescriptor berhasil menemukan $discoveredCountPhrase dari $totalScannedCount alamat yang diperiksa, $protocolDetailText$macContextText$classificationContextText, $mitigationActionText"
-        }
-    }
+    $conclusionParagraph = Get-DiscoverSummary @summaryParams
 
     Write-Host "`n[*] Conclusion: $conclusionParagraph" @Cha
 }
