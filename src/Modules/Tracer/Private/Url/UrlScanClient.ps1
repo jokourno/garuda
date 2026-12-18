@@ -28,47 +28,88 @@ function Invoke-VirusTotalUrlLookup {
         [string]$CacheDir,
 
         [Parameter(Mandatory = $true)]
-        [int]$CacheHours
+        [int]$CacheHours,
+
+        [AllowNull()]
+        [System.Net.Http.HttpClient]$HttpClient = $null
     )
 
-    $cacheFile  = Join-Path $CacheDir "$($UrlHash)_vt.json"
+    $cacheFile  = [System.IO.Path]::Combine($CacheDir, "${UrlHash}_vt.json")
     $parsedData = $null
     $fromCache  = $false
 
-    if (Test-Path $cacheFile) {
-        $fileInfo = Get-Item $cacheFile
-        if ($fileInfo.LastWriteTime -gt (Get-Date).AddHours(-$CacheHours)) {
+    if (Test-Path -LiteralPath $cacheFile -PathType Leaf) {
+        $fileInfo = Get-Item -LiteralPath $cacheFile
+        if ($fileInfo.Length -gt 0 -and $fileInfo.LastWriteTimeUtc -gt [DateTime]::UtcNow.AddHours(-$CacheHours)) {
             try {
-                $cachedObj  = (Get-Content -Path $cacheFile -Raw -ErrorAction Stop) | ConvertFrom-Json -ErrorAction Stop
-                $parsedData = if ($cachedObj.data) { $cachedObj.data } else { $cachedObj }
-                $fromCache  = $true
+                $cachedRaw = [System.IO.File]::ReadAllText($cacheFile, [System.Text.Encoding]::UTF8)
+                $cachedObj = $cachedRaw | ConvertFrom-Json -ErrorAction Stop
+                $candidate = $null
+
+                if ($cachedObj -is [System.Management.Automation.PSCustomObject]) {
+                    $dataProp = $cachedObj.PSObject.Properties['data']
+                    if ($null -ne $dataProp -and $dataProp.Value -is [System.Management.Automation.PSCustomObject]) {
+                        $candidate = $dataProp.Value
+                    }
+                    elseif ($null -ne $cachedObj.PSObject.Properties['attributes']) {
+                        $candidate = $cachedObj
+                    }
+                }
+
+                if ($null -ne $candidate) {
+                    $attrProp = $candidate.PSObject.Properties['attributes']
+                    if ($null -ne $attrProp -and $attrProp.Value -is [System.Management.Automation.PSCustomObject]) {
+                        $statsProp = $attrProp.Value.PSObject.Properties['last_analysis_stats']
+                        if ($null -ne $statsProp -and $statsProp.Value -is [System.Management.Automation.PSCustomObject]) {
+                            $parsedData = $candidate
+                            $fromCache  = $true
+                        }
+                    }
+                }
             }
-            catch {}
+            catch {
+                Write-Debug "VT URL cache invalid for ${UrlHash}: $($_.Exception.Message)"
+            }
         }
     }
 
     if ($null -eq $parsedData) {
+        $trimmedKey = $ApiKey.Trim()
+        if ([string]::IsNullOrWhiteSpace($trimmedKey) -or $trimmedKey -match '[\x00-\x1F\x7F]') {
+            return [PSCustomObject]@{ Verdict = 'ERROR (INVALID_KEY)'; FromCache = $false; StopFallback = $true }
+        }
+
         $urlBytes = [System.Text.Encoding]::UTF8.GetBytes($Url)
         $urlId    = [Convert]::ToBase64String($urlBytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
         $vtUri    = "https://www.virustotal.com/api/v3/urls/$urlId"
 
-        $handler = [System.Net.Http.HttpClientHandler]::new()
-        $handler.AllowAutoRedirect = $false
-        $handler.UseCookies        = $false
-
-        $client = [System.Net.Http.HttpClient]::new($handler)
-        $client.Timeout = [TimeSpan]::FromSeconds(15)
-        $client.MaxResponseContentBufferSize = 2MB
-
-        $req  = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, $vtUri)
-        $req.Headers.Add("x-apikey", $ApiKey.Trim())
-        $req.Headers.Add("Accept", "application/json")
-        $resp = $null
+        $localHandler = $null
+        $localClient  = $null
+        $activeClient = $HttpClient
+        $req          = $null
+        $resp         = $null
 
         try {
-            $resp       = $client.SendAsync($req).GetAwaiter().GetResult()
+            if ($null -eq $activeClient) {
+                Add-Type -AssemblyName System.Net.Http -ErrorAction SilentlyContinue
+                $localHandler = [System.Net.Http.HttpClientHandler]::new()
+                $localHandler.AllowAutoRedirect = $false
+                $localHandler.UseCookies        = $false
+
+                $localClient = [System.Net.Http.HttpClient]::new($localHandler)
+                $localClient.Timeout = [TimeSpan]::FromSeconds(15)
+                $localClient.MaxResponseContentBufferSize = 2MB
+                $activeClient = $localClient
+            }
+
+            $req = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, $vtUri)
+            if (-not $req.Headers.TryAddWithoutValidation('x-apikey', $trimmedKey)) {
+                return [PSCustomObject]@{ Verdict = 'ERROR (INVALID_KEY)'; FromCache = $false; StopFallback = $true }
+            }
+            [void]$req.Headers.TryAddWithoutValidation('Accept', 'application/json')
+
+            $resp       = $activeClient.SendAsync($req).GetAwaiter().GetResult()
             $statusCode = [int]$resp.StatusCode
-            $bodyText   = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
 
             if ($statusCode -eq 404) {
                 return [PSCustomObject]@{ Verdict = 'NOT_FOUND'; FromCache = $false; StopFallback = $false }
@@ -83,30 +124,81 @@ function Invoke-VirusTotalUrlLookup {
                 return [PSCustomObject]@{ Verdict = "ERROR ($statusCode)"; FromCache = $false; StopFallback = $false }
             }
 
-            $parsed     = $bodyText | ConvertFrom-Json -ErrorAction Stop
-            $parsedData = $parsed.data
+            $bodyText = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+            $parsed   = if (-not [string]::IsNullOrWhiteSpace($bodyText)) {
+                $bodyText | ConvertFrom-Json -ErrorAction Stop
+            }
+            else {
+                $null
+            }
+
+            $validData = $null
+            if ($parsed -is [System.Management.Automation.PSCustomObject]) {
+                $dataProp = $parsed.PSObject.Properties['data']
+                if ($null -ne $dataProp -and $dataProp.Value -is [System.Management.Automation.PSCustomObject]) {
+                    $attrProp = $dataProp.Value.PSObject.Properties['attributes']
+                    if ($null -ne $attrProp -and $attrProp.Value -is [System.Management.Automation.PSCustomObject]) {
+                        $statsProp = $attrProp.Value.PSObject.Properties['last_analysis_stats']
+                        if ($null -ne $statsProp -and $statsProp.Value -is [System.Management.Automation.PSCustomObject]) {
+                            $validData = $dataProp.Value
+                        }
+                    }
+                }
+            }
+
+            if ($null -eq $validData) {
+                return [PSCustomObject]@{ Verdict = 'UNKNOWN'; FromCache = $false; StopFallback = $false }
+            }
+
+            $parsedData = $validData
+
+            $tmpCache = "$cacheFile.$PID.tmp"
             try {
-                [System.IO.File]::WriteAllText($cacheFile, $bodyText, [System.Text.UTF8Encoding]::new($false))
-            } catch {}
+                [System.IO.File]::WriteAllText($tmpCache, $bodyText, [System.Text.UTF8Encoding]::new($false))
+                if (Test-Path -LiteralPath $cacheFile -PathType Leaf) {
+                    [System.IO.File]::Replace($tmpCache, $cacheFile, $null)
+                }
+                else {
+                    [System.IO.File]::Move($tmpCache, $cacheFile)
+                }
+            }
+            catch {
+                if (Test-Path -LiteralPath $tmpCache) {
+                    Remove-Item -LiteralPath $tmpCache -Force -ErrorAction SilentlyContinue
+                }
+                Write-Debug "VT URL cache write failed: $($_.Exception.Message)"
+            }
         }
         catch {
             return [PSCustomObject]@{ Verdict = 'TIMEOUT/ERR'; FromCache = $false; StopFallback = $false }
         }
         finally {
-            if ($null -ne $resp) { $resp.Dispose() }
-            $req.Dispose()
-            $client.Dispose()
-            $handler.Dispose()
+            if ($null -ne $resp)         { $resp.Dispose() }
+            if ($null -ne $req)          { $req.Dispose() }
+            if ($null -ne $localClient)  { $localClient.Dispose() }
+            if ($null -ne $localHandler) { $localHandler.Dispose() }
         }
     }
 
-    $stats = $parsedData.attributes.last_analysis_stats
+    $stats = $null
+    if ($parsedData -is [System.Management.Automation.PSCustomObject]) {
+        $attrProp = $parsedData.PSObject.Properties['attributes']
+        if ($null -ne $attrProp -and $attrProp.Value -is [System.Management.Automation.PSCustomObject]) {
+            $statsProp = $attrProp.Value.PSObject.Properties['last_analysis_stats']
+            if ($null -ne $statsProp -and $statsProp.Value -is [System.Management.Automation.PSCustomObject]) {
+                $stats = $statsProp.Value
+            }
+        }
+    }
+
     if ($null -eq $stats) {
         return [PSCustomObject]@{ Verdict = 'UNKNOWN'; FromCache = $fromCache; StopFallback = $false }
     }
 
-    $malicious  = if ($stats.malicious)  { [int]$stats.malicious }  else { 0 }
-    $suspicious = if ($stats.suspicious) { [int]$stats.suspicious } else { 0 }
+    $malProp    = $stats.PSObject.Properties['malicious']
+    $susProp    = $stats.PSObject.Properties['suspicious']
+    $malicious  = if ($null -ne $malProp -and $null -ne $malProp.Value) { [int]$malProp.Value } else { 0 }
+    $suspicious = if ($null -ne $susProp -and $null -ne $susProp.Value) { [int]$susProp.Value } else { 0 }
     $verdict    = if ($malicious -gt 0) { 'MALICIOUS' }
                   elseif ($suspicious -gt 0) { 'SUSPICIOUS' }
                   else { 'SAFE' }
@@ -139,37 +231,101 @@ function Invoke-UrlScanVerification {
 
     Add-Type -AssemblyName System.Net.Http -ErrorAction SilentlyContinue
 
-    $chaStyle = $Styles.Cha
-    $penStyle = $Styles.Pen
-    $apiKey   = $Config.ApiKey
+    $chaStyle     = $Styles.Cha
+    $penStyle     = $Styles.Pen
+    $apiKey       = if ($Config.ContainsKey('ApiKey'))       { [string]$Config.ApiKey }       else { '' }
+    $envFilePath  = if ($Config.ContainsKey('EnvFilePath'))  { [string]$Config.EnvFilePath }  else { $null }
+    $setEnvScript = if ($Config.ContainsKey('SetEnvScript')) { [string]$Config.SetEnvScript } else { $null }
+    $cfgVtKey     = if ($Config.ContainsKey('VtApiKey'))     { [string]$Config.VtApiKey }     else { '' }
+    $envRelLabel  = [System.IO.Path]::Combine('Support', '.env')
 
-    $cacheDir = Join-Path ([System.IO.Path]::GetTempPath()) "garuda_urlscans_cache"
-    if (-not (Test-Path $cacheDir)) {
+    $localAppData = [Environment]::GetFolderPath('LocalApplicationData')
+    $cacheRoot = if (-not [string]::IsNullOrWhiteSpace($localAppData)) {
+        [System.IO.Path]::Combine($localAppData, 'Garuda')
+    }
+    else {
+        $rawUser = if (-not [string]::IsNullOrWhiteSpace($env:USER)) {
+            $env:USER
+        }
+        elseif (-not [string]::IsNullOrWhiteSpace($env:USERNAME)) {
+            $env:USERNAME
+        }
+        else {
+            'default'
+        }
+        $userTag = $rawUser -replace '[^a-zA-Z0-9_-]', '_'
+        [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), "garuda_url_cache_$userTag")
+    }
+
+    $cacheDir = [System.IO.Path]::Combine($cacheRoot, 'urlscans_cache')
+    if (-not (Test-Path -LiteralPath $cacheDir -PathType Container)) {
         New-Item -Path $cacheDir -ItemType Directory -Force | Out-Null
     }
 
-    $vtCacheDir = Join-Path ([System.IO.Path]::GetTempPath()) "garuda_vt_url_cache"
-    if (-not (Test-Path $vtCacheDir)) {
+    $vtCacheDir = [System.IO.Path]::Combine($cacheRoot, 'vt_url_cache')
+    if (-not (Test-Path -LiteralPath $vtCacheDir -PathType Container)) {
         New-Item -Path $vtCacheDir -ItemType Directory -Force | Out-Null
     }
-    $vtApiKey      = if (-not [string]::IsNullOrWhiteSpace($Config.VtApiKey)) { $Config.VtApiKey } else { $env:VT_API_KEY }
+
+    $vtApiKey      = if (-not [string]::IsNullOrWhiteSpace($cfgVtKey)) { $cfgVtKey } else { $env:VT_API_KEY }
     $useVtFallback = $false
 
     if (-not (Get-Command -Name 'setEnv' -ErrorAction SilentlyContinue)) {
-        $srcRoot    = if ($Config.EnvFilePath) { Split-Path -Parent (Split-Path -Parent $Config.EnvFilePath) } else { $null }
-        $setEnvPath = if ($srcRoot) { [System.IO.Path]::Combine($srcRoot, 'Runtime', 'SetEnv.ps1') } else { $null }
-        if ($setEnvPath -and (Test-Path $setEnvPath)) {
-            . $setEnvPath
+        if ([string]::IsNullOrWhiteSpace($setEnvScript) -and -not [string]::IsNullOrWhiteSpace($envFilePath)) {
+            $srcRoot = Split-Path -Parent (Split-Path -Parent $envFilePath)
+            if (-not [string]::IsNullOrWhiteSpace($srcRoot)) {
+                $setEnvScript = [System.IO.Path]::Combine($srcRoot, 'Runtime', 'SetEnv.ps1')
+            }
+        }
+        if (-not [string]::IsNullOrWhiteSpace($setEnvScript) -and (Test-Path -LiteralPath $setEnvScript -PathType Leaf)) {
+            . $setEnvScript
+        }
+    }
+    $hasSetEnv = (-not [string]::IsNullOrWhiteSpace($envFilePath)) -and ($null -ne (Get-Command -Name 'setEnv' -ErrorAction SilentlyContinue))
+
+    $getUrlScansVerdict = {
+        param([AllowNull()][object]$Obj)
+        if (-not ($Obj -is [System.Management.Automation.PSCustomObject])) { return $null }
+        $vProp = $Obj.PSObject.Properties['verdict']
+        if ($null -eq $vProp -or $null -eq $vProp.Value) { return $null }
+        if ($vProp.Value -is [string]) {
+            if (-not [string]::IsNullOrWhiteSpace($vProp.Value)) { return $vProp.Value }
+            return $null
+        }
+        if ($vProp.Value -is [System.Management.Automation.PSCustomObject]) {
+            $innerProp = $vProp.Value.PSObject.Properties['verdict']
+            if ($null -ne $innerProp -and -not [string]::IsNullOrWhiteSpace([string]$innerProp.Value)) {
+                return [string]$innerProp.Value
+            }
+        }
+        return $null
+    }
+
+    $writeAtomicCache = {
+        param([string]$TargetPath, [string]$Content)
+        $tmpCache = "$TargetPath.$PID.tmp"
+        try {
+            [System.IO.File]::WriteAllText($tmpCache, $Content, [System.Text.UTF8Encoding]::new($false))
+            if (Test-Path -LiteralPath $TargetPath -PathType Leaf) {
+                [System.IO.File]::Replace($tmpCache, $TargetPath, $null)
+            }
+            else {
+                [System.IO.File]::Move($tmpCache, $TargetPath)
+            }
+        }
+        catch {
+            if (Test-Path -LiteralPath $tmpCache) {
+                Remove-Item -LiteralPath $tmpCache -Force -ErrorAction SilentlyContinue
+            }
+            Write-Debug "URLScans cache write failed: $($_.Exception.Message)"
         }
     }
 
-    $scanHandler = [System.Net.Http.HttpClientHandler]::new()
-    $scanHandler.UseCookies = $false
-    $scanClient = [System.Net.Http.HttpClient]::new($scanHandler)
-    $scanClient.Timeout = [TimeSpan]::FromSeconds(45)
-    $scanClient.MaxResponseContentBufferSize = 2MB
-
-    $sha256         = [System.Security.Cryptography.SHA256]::Create()
+    $scanHandler    = $null
+    $scanClient     = $null
+    $vtHandler      = $null
+    $vtClient       = $null
+    $sha256         = $null
     $scanResults    = [System.Collections.Generic.List[PSCustomObject]]::new()
     $authAttempt    = 0
     $maxAuthRetry   = 2
@@ -179,6 +335,13 @@ function Invoke-UrlScanVerification {
     Write-Host "[*] Checking $($Urls.Count) Unique URLs on URLScans.com (Cache: ${CacheHours}h)..." @chaStyle
 
     try {
+        $scanHandler = [System.Net.Http.HttpClientHandler]::new()
+        $scanHandler.UseCookies = $false
+        $scanClient = [System.Net.Http.HttpClient]::new($scanHandler)
+        $scanClient.Timeout = [TimeSpan]::FromSeconds(45)
+        $scanClient.MaxResponseContentBufferSize = 2MB
+
+        $sha256    = [System.Security.Cryptography.SHA256]::Create()
         $totalUrls = $Urls.Count
         $idx       = 0
 
@@ -190,28 +353,31 @@ function Invoke-UrlScanVerification {
 
             $hashBytes = $sha256.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($fullUrl.ToLowerInvariant()))
             $urlHash   = [System.BitConverter]::ToString($hashBytes).Replace('-', '').ToLowerInvariant()
-            $cacheFile = Join-Path $cacheDir "$urlHash.json"
+            $cacheFile = [System.IO.Path]::Combine($cacheDir, "$urlHash.json")
 
-            if (Test-Path $cacheFile) {
-                $fileInfo = Get-Item $cacheFile
-                if ($fileInfo.LastWriteTime -gt (Get-Date).AddHours(-$CacheHours)) {
+            if (Test-Path -LiteralPath $cacheFile -PathType Leaf) {
+                $fileInfo = Get-Item -LiteralPath $cacheFile
+                if ($fileInfo.Length -gt 0 -and $fileInfo.LastWriteTimeUtc -gt [DateTime]::UtcNow.AddHours(-$CacheHours)) {
                     try {
-                        $cachedObj    = (Get-Content -Path $cacheFile -Raw -ErrorAction Stop) | ConvertFrom-Json -ErrorAction Stop
-                        $verdictVal   = if ($cachedObj.verdict -is [string]) { $cachedObj.verdict } elseif ($cachedObj.verdict.verdict) { [string]$cachedObj.verdict.verdict } else { "UNKNOWN" }
-                        $cleanVerdict = (ConvertTo-UrlSanitizedText $verdictVal).ToUpperInvariant()
+                        $cachedRaw  = [System.IO.File]::ReadAllText($cacheFile, [System.Text.Encoding]::UTF8)
+                        $cachedObj  = $cachedRaw | ConvertFrom-Json -ErrorAction Stop
+                        $verdictVal = & $getUrlScansVerdict $cachedObj
 
-                        Write-Host "    [$idx/$totalUrls] [CACHE] $displayDomain -> $cleanVerdict" @chaStyle
+                        if (-not [string]::IsNullOrWhiteSpace($verdictVal)) {
+                            $cleanVerdict = (ConvertTo-UrlSanitizedText $verdictVal).ToUpperInvariant()
+                            Write-Host "    [$idx/$totalUrls] [CACHE] $displayDomain -> $cleanVerdict" @chaStyle
 
-                        $scanResults.Add([PSCustomObject]@{
-                            DetectedUrl = $displayDomain
-                            Verdict     = $cleanVerdict
-                            Source      = 'URLScans'
-                            FullUrl     = $fullUrl
-                        })
-                        continue
+                            $scanResults.Add([PSCustomObject]@{
+                                DetectedUrl = $displayDomain
+                                Verdict     = $cleanVerdict
+                                Source      = 'URLScans'
+                                FullUrl     = $fullUrl
+                            })
+                            continue
+                        }
                     }
                     catch {
-                        # Cache corrupted, proceed with query to API
+                        Write-Debug "URLScans cache invalid for ${urlHash}: $($_.Exception.Message)"
                     }
                 }
             }
@@ -220,62 +386,81 @@ function Invoke-UrlScanVerification {
                 Write-Host "    [$idx/$totalUrls] [SCAN]  $displayDomain" @chaStyle
 
                 while ($true) {
-                    $endpointUri = "https://urlscans.com/api/scan?url=$([System.Uri]::EscapeDataString($fullUrl))"
-                    $req = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, $endpointUri)
-                    $req.Headers.Add("X-API-Key", $apiKey.Trim())
-                    $req.Headers.Add("Accept", "application/json")
-
+                    $req  = $null
+                    $resp = $null
                     try {
-                        $resp = $scanClient.SendAsync($req).GetAwaiter().GetResult()
-                        try {
-                            $statusCode = [int]$resp.StatusCode
-                            $bodyText   = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+                        $trimmedKey = $apiKey.Trim()
+                        if ([string]::IsNullOrWhiteSpace($trimmedKey) -or $trimmedKey -match '[\x00-\x1F\x7F]') {
+                            Write-Host "[!] URLScans API key is empty or contains invalid characters." @penStyle
+                            $stopQueue = $true
+                            break
+                        }
 
-                            if ($resp.IsSuccessStatusCode) {
-                                $parsed = $bodyText | ConvertFrom-Json -ErrorAction Stop
-                                try {
-                                    [System.IO.File]::WriteAllText($cacheFile, $bodyText, [System.Text.UTF8Encoding]::new($false))
-                                } catch {}
+                        $endpointUri = "https://urlscans.com/api/scan?url=$([System.Uri]::EscapeDataString($fullUrl))"
+                        $req = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, $endpointUri)
+                        if (-not $req.Headers.TryAddWithoutValidation('X-API-Key', $trimmedKey)) {
+                            Write-Host "[!] Failed to set URLScans API key request header." @penStyle
+                            $stopQueue = $true
+                            break
+                        }
+                        [void]$req.Headers.TryAddWithoutValidation('Accept', 'application/json')
 
-                                $verdictVal = if ($parsed.verdict -is [string]) { $parsed.verdict } elseif ($parsed.verdict.verdict) { [string]$parsed.verdict.verdict } else { "UNKNOWN" }
+                        $resp       = $scanClient.SendAsync($req).GetAwaiter().GetResult()
+                        $statusCode = [int]$resp.StatusCode
+                        $bodyText   = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
 
-                                $scanResults.Add([PSCustomObject]@{
-                                    DetectedUrl = $displayDomain
-                                    Verdict     = (ConvertTo-UrlSanitizedText $verdictVal).ToUpperInvariant()
-                                    Source      = 'URLScans'
-                                    FullUrl     = $fullUrl
-                                })
-                                break
+                        if ($resp.IsSuccessStatusCode) {
+                            $parsed = if (-not [string]::IsNullOrWhiteSpace($bodyText)) {
+                                $bodyText | ConvertFrom-Json -ErrorAction Stop
                             }
-                            elseif ($statusCode -eq 401 -and $authAttempt -lt $maxAuthRetry) {
-                                $authAttempt++
-                                Write-Host "[!] The URLScans API key is invalid (HTTP 401)." @penStyle
+                            else {
+                                $null
+                            }
+
+                            $verdictVal = & $getUrlScansVerdict $parsed
+                            if (-not [string]::IsNullOrWhiteSpace($verdictVal)) {
+                                & $writeAtomicCache $cacheFile $bodyText
+                                $cleanVerdict = (ConvertTo-UrlSanitizedText $verdictVal).ToUpperInvariant()
+                            }
+                            else {
+                                $cleanVerdict = 'UNKNOWN'
+                            }
+
+                            $scanResults.Add([PSCustomObject]@{
+                                DetectedUrl = $displayDomain
+                                Verdict     = $cleanVerdict
+                                Source      = 'URLScans'
+                                FullUrl     = $fullUrl
+                            })
+                            break
+                        }
+                        elseif ($statusCode -eq 401 -and $authAttempt -lt $maxAuthRetry) {
+                            $authAttempt++
+                            Write-Host "[!] The URLScans API key is invalid (HTTP 401)." @penStyle
+                            if ($hasSetEnv) {
                                 Show-UrlScansGuide -ChaStyle $chaStyle
-                                $isUpdated = setEnv -KeyName 'URLSCANS_API_KEY' -EnvPath $Config.EnvFilePath
+                                $isUpdated = setEnv -KeyName 'URLSCANS_API_KEY' -EnvPath $envFilePath
                                 if ($isUpdated -and -not [string]::IsNullOrWhiteSpace($env:URLSCANS_API_KEY)) {
                                     $apiKey = $env:URLSCANS_API_KEY
                                     continue
                                 }
-                                $stopQueue = $true
-                                break
                             }
-                            elseif ($statusCode -eq 429) {
-                                Write-Host "[!] URLScans rate limited (HTTP 429). Switching to VirusTotal..." @penStyle
-                                $useVtFallback = $true
-                                break
-                            }
-                            else {
-                                $scanResults.Add([PSCustomObject]@{
-                                    DetectedUrl = $displayDomain
-                                    Verdict     = "ERROR ($statusCode)"
-                                    Source      = 'URLScans'
-                                    FullUrl     = $fullUrl
-                                })
-                                break
-                            }
+                            $stopQueue = $true
+                            break
                         }
-                        finally {
-                            $resp.Dispose()
+                        elseif ($statusCode -eq 429) {
+                            Write-Host "[!] URLScans rate limited (HTTP 429). Switching to VirusTotal..." @penStyle
+                            $useVtFallback = $true
+                            break
+                        }
+                        else {
+                            $scanResults.Add([PSCustomObject]@{
+                                DetectedUrl = $displayDomain
+                                Verdict     = "ERROR ($statusCode)"
+                                Source      = 'URLScans'
+                                FullUrl     = $fullUrl
+                            })
+                            break
                         }
                     }
                     catch {
@@ -288,17 +473,20 @@ function Invoke-UrlScanVerification {
                         break
                     }
                     finally {
-                        $req.Dispose()
+                        if ($null -ne $resp) { $resp.Dispose() }
+                        if ($null -ne $req)  { $req.Dispose() }
                     }
                 }
             }
 
             if ($useVtFallback) {
                 if ([string]::IsNullOrWhiteSpace($vtApiKey)) {
-                    Write-Host "[!] VT_API_KEY has not been set in Support\.env." @penStyle
-                    Show-VirusTotalGuide -ChaStyle $chaStyle
-                    $null = setEnv -KeyName 'VT_API_KEY' -EnvPath $Config.EnvFilePath
-                    $vtApiKey = $env:VT_API_KEY
+                    Write-Host "[!] VT_API_KEY has not been set in $envRelLabel." @penStyle
+                    if ($hasSetEnv) {
+                        Show-VirusTotalGuide -ChaStyle $chaStyle
+                        $null = setEnv -KeyName 'VT_API_KEY' -EnvPath $envFilePath
+                        $vtApiKey = $env:VT_API_KEY
+                    }
 
                     if ([string]::IsNullOrWhiteSpace($vtApiKey)) {
                         Write-Host "[!] VT_API_KEY is still empty. Stopping the queue." @penStyle
@@ -313,17 +501,37 @@ function Invoke-UrlScanVerification {
                 }
 
                 if (-not $stopQueue) {
+                    if ($null -eq $vtClient) {
+                        $vtHandler = [System.Net.Http.HttpClientHandler]::new()
+                        $vtHandler.AllowAutoRedirect = $false
+                        $vtHandler.UseCookies        = $false
+
+                        $vtClient = [System.Net.Http.HttpClient]::new($vtHandler)
+                        $vtClient.Timeout = [TimeSpan]::FromSeconds(15)
+                        $vtClient.MaxResponseContentBufferSize = 2MB
+                    }
+
                     while ($true) {
-                        $vtRes = Invoke-VirusTotalUrlLookup -Url $fullUrl -UrlHash $urlHash -ApiKey $vtApiKey -CacheDir $vtCacheDir -CacheHours $CacheHours
+                        $vtParams = @{
+                            Url        = $fullUrl
+                            UrlHash    = $urlHash
+                            ApiKey     = $vtApiKey
+                            CacheDir   = $vtCacheDir
+                            CacheHours = $CacheHours
+                            HttpClient = $vtClient
+                        }
+                        $vtRes = Invoke-VirusTotalUrlLookup @vtParams
 
                         if ($vtRes.Verdict -eq 'ERROR (401)' -and $vtAuthAttempt -lt $maxVtAuthRetry) {
                             $vtAuthAttempt++
                             Write-Host "[!] The VirusTotal API key is invalid (HTTP 401)." @penStyle
-                            Show-VirusTotalGuide -ChaStyle $chaStyle
-                            $isUpdated = setEnv -KeyName 'VT_API_KEY' -EnvPath $Config.EnvFilePath
-                            if ($isUpdated -and -not [string]::IsNullOrWhiteSpace($env:VT_API_KEY)) {
-                                $vtApiKey = $env:VT_API_KEY
-                                continue
+                            if ($hasSetEnv) {
+                                Show-VirusTotalGuide -ChaStyle $chaStyle
+                                $isUpdated = setEnv -KeyName 'VT_API_KEY' -EnvPath $envFilePath
+                                if ($isUpdated -and -not [string]::IsNullOrWhiteSpace($env:VT_API_KEY)) {
+                                    $vtApiKey = $env:VT_API_KEY
+                                    continue
+                                }
                             }
                             $scanResults.Add([PSCustomObject]@{
                                 DetectedUrl = $displayDomain
@@ -360,9 +568,11 @@ function Invoke-UrlScanVerification {
         }
     }
     finally {
-        $sha256.Dispose()
-        $scanClient.Dispose()
-        $scanHandler.Dispose()
+        if ($null -ne $sha256)      { $sha256.Dispose() }
+        if ($null -ne $vtClient)    { $vtClient.Dispose() }
+        if ($null -ne $vtHandler)   { $vtHandler.Dispose() }
+        if ($null -ne $scanClient)  { $scanClient.Dispose() }
+        if ($null -ne $scanHandler) { $scanHandler.Dispose() }
     }
 
     if ($scanResults.Count -gt 0) {

@@ -5,7 +5,7 @@ function portToScan {
         [switch]$QuickScan,
 
         [Parameter(Mandatory = $false)]
-        [int[]]$Ports,
+        [string[]]$Ports,
 
         [Parameter(Mandatory = $false)]
         [int]$PMin = 1,
@@ -14,33 +14,58 @@ function portToScan {
         [int]$PMax = 65535
     )
 
-    $portsToScan = @()
-        
-    if ($quickScan) {
-        $ConfigPath = [System.IO.Path]::Combine($PSScriptRoot, '..', '..', '..', 'Support', 'QuickScanPorts.psd1')
-        
-        if (Test-Path -Path $ConfigPath -PathType Leaf) {
+    $hasSpecificPortInput = (@($Ports | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })).Count -gt 0
+
+    if ($QuickScan) {
+        $configPath = [System.IO.Path]::Combine($PSScriptRoot, '..', '..', '..', 'Support', 'QuickScanPorts.psd1')
+
+        if (Test-Path -LiteralPath $configPath -PathType Leaf) {
             try {
-                $ConfigData = Import-PowerShellDataFile -Path $ConfigPath -ErrorAction Stop
-                $portsToScan = [int[]]$ConfigData.QuickScanPorts
+                $configData = Import-PowerShellDataFile -Path $configPath -ErrorAction Stop
+                $validPorts = [System.Collections.Generic.HashSet[int]]::new()
+                foreach ($p in @($configData.QuickScanPorts)) {
+                    $parsedPort = 0
+                    if ([int]::TryParse([string]$p, [ref]$parsedPort) -and $parsedPort -ge 1 -and $parsedPort -le 65535) {
+                        [void]$validPorts.Add($parsedPort)
+                    }
+                }
+                return [int[]]@($validPorts | Sort-Object)
             }
             catch {
                 Write-Warning "[Garuda] Failed to read configuration QuickScanPorts.psd1: $_"
             }
-        } else {
-            Write-Warning "[Garuda] QuickScan configuration file not found in: $ConfigPath"
         }
+        else {
+            Write-Warning "[Garuda] QuickScan configuration file not found in: $configPath"
+        }
+        return [int[]]@()
     }
-    elseif ($null -ne $Ports -and $Ports.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace($Ports[0])) {
-        $portsToScan = [int[]]$ports
+    elseif ($hasSpecificPortInput) {
+        $validPorts = [System.Collections.Generic.HashSet[int]]::new()
+        foreach ($entry in $Ports) {
+            if ([string]::IsNullOrWhiteSpace($entry)) { continue }
+            foreach ($token in ($entry -split ',')) {
+                $trimmed = $token.Trim()
+                if ([string]::IsNullOrWhiteSpace($trimmed)) { continue }
+
+                $parsedPort = 0
+                if ([int]::TryParse($trimmed, [ref]$parsedPort) -and $parsedPort -ge 1 -and $parsedPort -le 65535) {
+                    [void]$validPorts.Add($parsedPort)
+                }
+                else {
+                    Write-Warning "[Garuda] Ignoring invalid port: '$trimmed' (valid range: 1-65535)."
+                }
+            }
+        }
+        return [int[]]@($validPorts | Sort-Object)
     }
     else {
-        if ($PMin -le $PMax) {
-            $portsToScan = [int[]]($PMin..$PMax)
-        } else {
-            Write-Warning "[Garuda] Invalid port range ($PMin greater than $PMax)."
+        if ($PMin -ge 1 -and $PMax -le 65535 -and $PMin -le $PMax) {
+            return [int[]]($PMin..$PMax)
+        }
+        else {
+            Write-Warning "[Garuda] Invalid port range ($PMin-$PMax). Valid range is 1-65535 and PMin must be <= PMax."
+            return [int[]]@()
         }
     }
-    
-    return $portsToScan
 }

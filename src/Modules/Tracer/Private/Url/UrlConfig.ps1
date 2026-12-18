@@ -31,12 +31,21 @@ function Get-UrlScanConfig {
         [hashtable]$Styles
     )
 
-    $chaStyle = $Styles.Cha
-    $penStyle = $Styles.Pen
+    $chaStyle =$Styles.Cha
+    $penStyle =$Styles.Pen
 
-    $srcRoot = if (-not [string]::IsNullOrWhiteSpace($ScriptRoot)) { $ScriptRoot } else { $PWD.Path }
-    while ($srcRoot -and -not ((Test-Path (Join-Path $srcRoot "Support")) -and (Test-Path (Join-Path $srcRoot "Runtime")))) {
-        $srcRoot = Split-Path -Parent $srcRoot
+    $srcRoot = if (-not [string]::IsNullOrWhiteSpace($ScriptRoot)) { $ScriptRoot } else {$PWD.Path }
+    while (-not [string]::IsNullOrWhiteSpace($srcRoot)) {
+        $hasSupport = Test-Path -LiteralPath ([System.IO.Path]::Combine($srcRoot, 'Support')) -PathType Container
+        $hasRuntime = Test-Path -LiteralPath ([System.IO.Path]::Combine($srcRoot, 'Runtime')) -PathType Container
+        if ($hasSupport -and$hasRuntime) { break }
+
+        $parent = Split-Path -Parent $srcRoot
+        if ([string]::IsNullOrWhiteSpace($parent) -or $parent -eq$srcRoot) {
+            $srcRoot =$null
+            break
+        }
+        $srcRoot =$parent
     }
 
     if ([string]::IsNullOrWhiteSpace($srcRoot)) {
@@ -44,42 +53,70 @@ function Get-UrlScanConfig {
         return $null
     }
 
+    $envRelLabel  = [System.IO.Path]::Combine('Support', '.env')
     $envFilePath  = [System.IO.Path]::Combine($srcRoot, 'Support', '.env')
     $setEnvScript = [System.IO.Path]::Combine($srcRoot, 'Runtime', 'SetEnv.ps1')
-    if (Test-Path $setEnvScript) {
+    if (Test-Path -LiteralPath $setEnvScript -PathType Leaf) {
         . $setEnvScript
     }
 
-    if (-not (Test-Path $envFilePath)) {
+    $hasSetEnv      =$null -ne (Get-Command -Name 'setEnv' -ErrorAction SilentlyContinue)
+    $promptedForEnv =$false
+
+    if (-not (Test-Path -LiteralPath $envFilePath -PathType Leaf)) {
         Write-Host "[!] The .env support file has not been found." @penStyle
-        Show-UrlScansGuide -ChaStyle $chaStyle
-        $null = setEnv -KeyName 'URLSCANS_API_KEY' -EnvPath $envFilePath
+        if ($hasSetEnv) {
+            Show-UrlScansGuide -ChaStyle $chaStyle
+            $null = setEnv -KeyName 'URLSCANS_API_KEY' -EnvPath $envFilePath
+            $promptedForEnv =$true
+        }
     }
 
-    if (Test-Path $envFilePath) {
-        foreach ($line in [System.IO.File]::ReadAllLines($envFilePath)) {
-            if ($line -match '^\s*([^#=]+?)\s*=\s*(.*)$') {
-                $k = $matches[1].Trim()
-                $v = ($matches[2].Trim() -replace '^["'']+|["'']+$', '').Trim()
-                [System.Environment]::SetEnvironmentVariable($k, $v, 'Process')
+    if (Test-Path -LiteralPath $envFilePath -PathType Leaf) {
+        foreach ($line in [System.IO.File]::ReadAllLines($envFilePath, [System.Text.Encoding]::UTF8)) {
+            $trimmedLine =$line.Trim()
+            if ([string]::IsNullOrWhiteSpace($trimmedLine) -or$trimmedLine.StartsWith('#')) { continue }
+            if ($trimmedLine -match '\A(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\z') {
+                $k =$Matches[1]
+                if ($k -notin @('URLSCANS_API_KEY', 'VT_API_KEY')) { continue }
+
+                $rawVal =$Matches[2].Trim()
+                $v = if ($rawVal -match '\A"([^"]*)"\s*(?:#.*)?\z') {
+                    $Matches[1]
+                }
+                elseif ($rawVal -match "\A'([^']*)'\s*(?:#.*)?\z") {
+                    $Matches[1]
+                }
+                else {
+                    ($rawVal -replace '\s+#.*\z', '').Trim()
+                }
+
+                if (-not [string]::IsNullOrWhiteSpace($v)) {
+                    [System.Environment]::SetEnvironmentVariable($k,$v, 'Process')
+                }
             }
         }
 
-        if ([string]::IsNullOrWhiteSpace($env:URLSCANS_API_KEY)) {
-            Write-Host "[!] URLSCANS_API_KEY has not been set in Support\.env." @penStyle
-            Show-UrlScansGuide -ChaStyle $chaStyle
-            $null = setEnv -KeyName 'URLSCANS_API_KEY' -EnvPath $envFilePath
+        if ([string]::IsNullOrWhiteSpace($env:URLSCANS_API_KEY) -and -not$promptedForEnv) {
+            Write-Host "[!] URLSCANS_API_KEY has not been set in $envRelLabel." @penStyle
+            if ($hasSetEnv) {
+                Show-UrlScansGuide -ChaStyle $chaStyle
+                $null = setEnv -KeyName 'URLSCANS_API_KEY' -EnvPath $envFilePath
+            }
         }
     }
 
-    $apiKey = $env:URLSCANS_API_KEY
+    $apiKey =$env:URLSCANS_API_KEY
     if ([string]::IsNullOrWhiteSpace($apiKey)) {
         return $null
     }
 
+    $vtApiKey = if (-not [string]::IsNullOrWhiteSpace($env:VT_API_KEY)) {$env:VT_API_KEY.Trim() } else { '' }
+
     return @{
-        ApiKey      = $apiKey
-        VtApiKey    = $env:VT_API_KEY
-        EnvFilePath = $envFilePath
+        ApiKey       = $apiKey.Trim()
+        VtApiKey     = $vtApiKey
+        EnvFilePath  = $envFilePath
+        SetEnvScript = $setEnvScript
     }
 }

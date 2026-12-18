@@ -6,11 +6,11 @@ $emailHelperFiles = @(
     'EmailAnalysis.ps1'
 )
 
-foreach ($helperFile in $emailHelperFiles) {
-    $helperPath = Join-Path $PSScriptRoot $helperFile
-    if (Test-Path $helperPath) {
-        . $helperPath
+foreach ($helperFile in $emailHelperFiles) {$helperPath = [System.IO.Path]::Combine($PSScriptRoot,$helperFile)
+    if (-not (Test-Path -LiteralPath $helperPath -PathType Leaf)) {
+        throw "Critical: Required email helper file not found: $helperPath"
     }
+    . $helperPath
 }
 
 function email {
@@ -20,8 +20,8 @@ function email {
         [string]$target
     )
 
-    $styles = Get-EmailStyles
-    $cha    = $styles.Cha
+    $styles     = Get-EmailStyles
+    $cha        =$styles.Cha
     $cleanEmail = Test-ValidEmailAddress -Address $target -PenStyle $styles.Pen
     if (-not $cleanEmail) { return }
 
