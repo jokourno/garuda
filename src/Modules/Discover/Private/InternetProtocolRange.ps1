@@ -1,17 +1,17 @@
 function internetProtocolRange {
     [CmdletBinding()]
     param (
-    	[Parameter(Mandatory = $true)]
-    	[string] $Subnet
+        [Parameter(Mandatory = $true)]
+        [string] $Subnet
     )
-    
-    $regex = '^(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)/(?:[0-9]|[1-2][0-9]|3[0-2])$'
-    
+
+    $regex = '\A(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)/(?:[0-9]|[12][0-9]|3[0-2])\z'
+
     if ($Subnet -notmatch $regex) {
         throw "Critical: Input '$Subnet' not a valid IP/CIDR format."
     }
 
-    $ip, $cidr = $subnet -split '/'
+    $ip, $cidr = $Subnet -split '/'
     $maskBits = [int]$cidr
 
     if ($maskBits -lt 16) {
@@ -19,27 +19,29 @@ function internetProtocolRange {
     }
 
     $ipBytes = [System.Net.IPAddress]::Parse($ip).GetAddressBytes()
-    [Array]::Reverse($ipBytes)
-    $ipInt = [BitConverter]::ToUInt32($ipBytes, 0)
+    $ipInt = [uint64](
+        ([uint64]$ipBytes[0] -shl 24) -bor
+        ([uint64]$ipBytes[1] -shl 16) -bor
+        ([uint64]$ipBytes[2] -shl 8) -bor
+        [uint64]$ipBytes[3]
+    )
 
-    if ($maskBits -eq 0) {
-        $maskInt = 0
-    } else {
-        $maskInt = [uint32]([uint32]::MaxValue -shl (32 - $maskBits))
-    }
+    $wildcardInt = [uint64](([uint64]1 -shl (32 - $maskBits)) - [uint64]1)
+    $maskInt     = [uint64]([uint64][uint32]::MaxValue - $wildcardInt)
+    $startIpInt  = [uint64]($ipInt -band $maskInt)
+    $endIpInt    = [uint64]($startIpInt + $wildcardInt)
 
-    $startIpInt = [uint32]($ipInt -band $maskInt)
-    $wildcardInt = [uint32]([uint32]::MaxValue - $maskInt) 
-    $endIpInt = [uint32]($startIpInt + $wildcardInt)
-    
     if ($maskBits -lt 31) {
-        $startIpInt += 1
-        $endIpInt -= 1
+        $startIpInt++
+        $endIpInt--
     }
 
-    for ($i = $startIpInt; $i -le $endIpInt; $i++) {
-        $bytes = [BitConverter]::GetBytes([uint32]$i)
-        [Array]::Reverse($bytes)
-        [System.Net.IPAddress]::new($bytes).ToString()
+    $buffer = [byte[]]::new(4)
+    for ([uint64]$i = $startIpInt; $i -le $endIpInt; $i++) {
+        $buffer[0] = [byte](($i -shr 24) -band 0xFF)
+        $buffer[1] = [byte](($i -shr 16) -band 0xFF)
+        $buffer[2] = [byte](($i -shr 8) -band 0xFF)
+        $buffer[3] = [byte]($i -band 0xFF)
+        [System.Net.IPAddress]::new($buffer).ToString()
     }
 }
