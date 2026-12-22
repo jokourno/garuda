@@ -36,14 +36,24 @@ function Get-HashConfig {
         $srcRoot = $parent
     }
 
+    # [PERUBAHAN] Prioritaskan $env:VT_API_KEY sebelum memvalidasi Support/Runtime dan membaca .env
+    $envFilePath  = if (-not [string]::IsNullOrWhiteSpace($srcRoot)) { [System.IO.Path]::Combine($srcRoot, 'Support', '.env') } else { $null }
+    $setEnvScript = if (-not [string]::IsNullOrWhiteSpace($srcRoot)) { [System.IO.Path]::Combine($srcRoot, 'Runtime', 'SetEnv.ps1') } else { $null }
+
+    if (-not [string]::IsNullOrWhiteSpace($env:VT_API_KEY)) {
+        return @{
+            ApiKey       = $env:VT_API_KEY.Trim()
+            EnvFilePath  = $envFilePath
+            SetEnvScript = $setEnvScript
+        }
+    }
+
     if ([string]::IsNullOrWhiteSpace($srcRoot)) {
         Write-Host "[!] The root directory 'src' (Support & Runtime) was not found." @pen
         return $null
     }
 
-    $envRelLabel  = [System.IO.Path]::Combine('Support', '.env')
-    $envFilePath  = [System.IO.Path]::Combine($srcRoot, 'Support', '.env')
-    $setEnvScript = [System.IO.Path]::Combine($srcRoot, 'Runtime', 'SetEnv.ps1')
+    $envRelLabel = [System.IO.Path]::Combine('Support', '.env')
     if (Test-Path -LiteralPath $setEnvScript -PathType Leaf) {
         . $setEnvScript
     }

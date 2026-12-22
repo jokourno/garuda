@@ -32,30 +32,38 @@ function Get-EmailRiskAssessment {
         "yang dilayani oleh $($Network.Provider) ($($Network.Domain))"
     }
 
+    $unavailableSources = [System.Collections.Generic.List[string]]::new()
+    if ($IntelX.Status -in @('Skipped', 'Error')) { $unavailableSources.Add('Intelligence X') }
+    if ($Cavalier.Status -eq 'Error')             { $unavailableSources.Add('Hudson Rock Cavalier') }
+    if ($Xposed.Status -eq 'Error')               { $unavailableSources.Add('XposedOrNot') }
+
+    $allSourcesUnavailable = ($unavailableSources.Count -eq 3)
+
     $riskLevel = if ($isCompromised -and ($isBreached -or $isIntelxHit)) { 'kritis' }
     elseif ($isCompromised -or ($isBreached -and $Xposed.Count -ge 3 -and $isIntelxHit) -or ($isRoleBased -and $hasThreatHit)) { 'tinggi' }
     elseif ($hasThreatHit -or $isDisposable -or (-not $Network.HasMX)) { 'sedang' }
+    elseif ($allSourcesUnavailable) { 'tidak diketahui' }
     else { 'rendah' }
 
     if (-not $hasThreatHit -and -not $isDisposable -and $Network.HasMX) {
-        $dnsCaveat = if ($weakDnsAuth) {
-            ", namun karena konfigurasi autentikasi domain (SPF: $($Network.SPF), DMARC: $($Network.DMARC)) belum optimal terhadap pemalsuan pengirim, disarankan tetap memverifikasi keaslian header pesan apabila alamat ini menjadi pengirim komunikasi sensitif."
+        if ($allSourcesUnavailable) {
+            $conclusionParagraph = "Alamat email $CleanEmail ($($Contact.AccountRole) - $($Contact.ProviderType)) ${infraDesc} ${osintText}berada pada status risiko tidak diketahui karena seluruh sumber intelijen ancaman ($($unavailableSources -join ', ')) tidak tersedia atau dilewati saat pemeriksaan berlangsung, sehingga disarankan mengulangi pemindaian setelah konektivitas dan konfigurasi API tersedia."
         }
         else {
-            " serta didukung konfigurasi autentikasi domain yang memadai (SPF: $($Network.SPF), DMARC: $($Network.DMARC)), sehingga akun ini terpantau aman dan tidak memerlukan tindakan pembatasan akses maupun pemblokiran."
+            $dnsCaveat = if ($weakDnsAuth) {
+                ", namun karena konfigurasi autentikasi domain (SPF: $($Network.SPF), DMARC: $($Network.DMARC)) belum optimal terhadap pemalsuan pengirim, disarankan tetap memverifikasi keaslian header pesan apabila alamat ini menjadi pengirim komunikasi sensitif."
+            }
+            else {
+                " serta didukung konfigurasi autentikasi domain yang memadai (SPF: $($Network.SPF), DMARC: $($Network.DMARC)), sehingga akun ini terpantau aman dan tidak memerlukan tindakan pembatasan akses maupun pemblokiran."
+            }
+
+            $coverageNote = if ($unavailableSources.Count -gt 0) {
+                " (catatan: pemeriksaan pada $($unavailableSources -join ', ') tidak tersedia/dilewati)"
+            }
+            else { "" }
+
+            $conclusionParagraph = "Alamat email $CleanEmail ($($Contact.AccountRole) - $($Contact.ProviderType)) ${infraDesc} ${osintText}terpantau bersih dengan 0 temuan eksposur pada sumber intelijen ancaman yang diperiksa${coverageNote}${dnsCaveat}"
         }
-
-        $unavailableSources = [System.Collections.Generic.List[string]]::new()
-        if ($IntelX.Status -in @('Skipped', 'Error')) { $unavailableSources.Add('Intelligence X') }
-        if ($Cavalier.Status -eq 'Error')             { $unavailableSources.Add('Hudson Rock Cavalier') }
-        if ($Xposed.Status -eq 'Error')               { $unavailableSources.Add('XposedOrNot') }
-
-        $coverageNote = if ($unavailableSources.Count -gt 0) {
-            " (catatan: pemeriksaan pada $($unavailableSources -join ', ') tidak tersedia/dilewati)"
-        }
-        else { "" }
-
-        $conclusionParagraph = "Alamat email $CleanEmail ($($Contact.AccountRole) - $($Contact.ProviderType)) ${infraDesc} ${osintText}terpantau bersih dengan 0 temuan eksposur pada sumber intelijen ancaman yang diperiksa${coverageNote}${dnsCaveat}"
     }
     else {
         $findingClauses = [System.Collections.Generic.List[string]]::new()
