@@ -7,6 +7,8 @@ function helpSupport {
 Usage: garuda -help
 
 [ 1. DISCOVER (Host Discovery) ]
+   ├── Local endpoints (interfaces, IP, gateway, DNS, MAC):
+   │   garuda -targets "localhost" -discover
    ├── Subnet discovery:
    │   garuda -targets "10.0.0.0/24" -discover
    ├── Single host/domain:
