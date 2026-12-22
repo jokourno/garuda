@@ -32,8 +32,7 @@ function Initialize-JintEngine {
     $basePaths = @(
         $BaseScriptRoot,
         $srcRoot,
-        $scriptParent,
-        (Get-Location).Path
+        $scriptParent
     ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
 
     $acornimaPath = $null
