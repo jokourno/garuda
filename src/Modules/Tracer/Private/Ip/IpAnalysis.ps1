@@ -16,9 +16,8 @@ function Get-AbuseIpRiskAssessment {
         5  = 'FTP Brute-Force'; 6 = 'Ping of Death'; 7 = 'Phishing'; 8 = 'Fraud VoIP'
         9  = 'Open Proxy'; 10 = 'Web Spam'; 11 = 'Email Spam'; 12 = 'Blog Spam'
         13 = 'VPN IP'; 14 = 'Port Scan'; 15 = 'Hacking'; 16 = 'SQL Injection'
-        17 = 'Spoofing'; 18 = 'SSH Brute-Force'; 19 = 'Web Attack'; 20 = 'Brute-Force'
-        21 = 'Bad Web Bot'; 22 = 'Exploited Host'; 23 = 'Web App Attack'; 24 = 'SSH'
-        25 = 'IoT Targeted'
+        17 = 'Spoofing'; 18 = 'Brute-Force'; 19 = 'Bad Web Bot'; 20 = 'Exploited Host'
+        21 = 'Web App Attack'; 22 = 'SSH'; 23 = 'IoT Targeted'
     }
 
     $catCounts     = @{}
