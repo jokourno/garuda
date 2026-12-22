@@ -33,7 +33,7 @@ function Resolve-PhoneMetadata {
         $e164     = "+62$svcCode$subNum"
         $local    = "0$svcCode$subNum"
         $country  = 'Indonesia (+62)'
-        $lineType = 'Toll-Free / Enterprise Service'
+        $lineType = if ($svcCode -eq '809') { 'Premium Rate / Legacy Dial-Up' } else { 'Toll-Free / Enterprise Service' }
         $isValid  = $true
         $operator = switch ($svcCode) {
             '800' { 'Toll-Free Service (Bebas Pulsa)'; break }
