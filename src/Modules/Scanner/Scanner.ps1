@@ -94,7 +94,11 @@ function scanner {
                 if ($null -eq $addresses -or $addresses.Count -eq 0) {
                     throw "No IP address returned."
                 }
-                $resolvedIP = $addresses[0]
+
+                $resolvedIP = ($addresses | Where-Object {
+                    $_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork
+                } | Select-Object -First 1) ?? $addresses[0]
+
                 $targetIPString = $resolvedIP.IPAddressToString
                 $targetFamily   = $resolvedIP.AddressFamily
 
@@ -146,7 +150,7 @@ function scanner {
                                 Write-Verbose -Message "$Target port $portInt Open"
 
                                 $svcParts = if ($portsHashTable.ContainsKey($portInt)) {
-                                    $portsHashTable[$portInt].Split('|')
+                                    $portsHashTable[$portInt]
                                 }
                                 else {
                                     @("Unknown", "Unknown")
