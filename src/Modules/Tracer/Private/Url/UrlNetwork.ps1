@@ -52,11 +52,15 @@ function Test-SafePublicUri {
                 }
             }
             elseif ($ip.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6) {
-                if ($ip.IsIPv6LinkLocal -or $ip.IsIPv6SiteLocal -or $ip.IsIPv6Multicast) {
+                $isIpv4Compat = ($bytes[0..11] | Where-Object { $_ -ne 0 }).Count -eq 0
+                $isNat64      = ($bytes[0] -eq 0x00 -and $bytes[1] -eq 0x64 -and $bytes[2] -eq 0xFF -and $bytes[3] -eq 0x9B)
+                $isDocV6      = ($bytes[0] -eq 0x20 -and $bytes[1] -eq 0x01 -and $bytes[2] -eq 0x0D -and $bytes[3] -eq 0xB8)
+                $isDiscardV6  = ($bytes[0] -eq 0x01 -and $bytes[1] -eq 0x00 -and (($bytes[2..7] | Where-Object { $_ -ne 0 }).Count -eq 0))
+
+                if ($ip.Equals([System.Net.IPAddress]::IPv6None) -or $ip.ScopeId -ne 0 -or
+                    $ip.IsIPv6LinkLocal -or $ip.IsIPv6SiteLocal -or $ip.IsIPv6Multicast -or
+                    (($bytes[0] -band 0xFE) -eq 0xFC) -or $isIpv4Compat -or $isNat64 -or $isDocV6 -or $isDiscardV6) {
                     return [PSCustomObject]@{ Safe = $false; Reason = "Points to a Local/Reserved IPv6 Address ($ip)" }
-                }
-                if (($bytes[0] -band 0xFE) -eq 0xFC) {
-                    return [PSCustomObject]@{ Safe = $false; Reason = "Directing toward IPv6 Unique Local ($ip)" }
                 }
             }
         }
