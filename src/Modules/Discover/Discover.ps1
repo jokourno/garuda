@@ -1,5 +1,6 @@
 . "$([System.IO.Path]::Combine($PSScriptRoot, 'Private', 'InternetProtocolRange.ps1'))"
 . "$([System.IO.Path]::Combine($PSScriptRoot, 'Private', 'DiscoverSummary.ps1'))"
+. "$([System.IO.Path]::Combine($PSScriptRoot, 'Private', 'LocalEndpointInfo.ps1'))"
 
 function discover {
     [CmdletBinding()]
@@ -39,6 +40,10 @@ function discover {
             return $false
         }
 
+        if ($parsed.IsIPv4MappedToIPv6) {
+            $parsed = $parsed.MapToIPv4()
+        }
+
         if ([System.Net.IPAddress]::IsLoopback($parsed)) {
             return $true
         }
@@ -54,7 +59,12 @@ function discover {
             )
         }
 
-        return $parsed.IsIPv6LinkLocal
+        if ($parsed.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6) {
+            $b = $parsed.GetAddressBytes()
+            return ($parsed.IsIPv6LinkLocal -or (($b[0] -band 0xFE) -eq 0xFC))
+        }
+
+        return $false
     }
 
     function Get-NeighborTable {
@@ -102,13 +112,21 @@ function discover {
             [int]$TimeoutMs = 1000
         )
 
+        $parsedAddr = $null
+        $isIp       = [System.Net.IPAddress]::TryParse($Address, [ref]$parsedAddr)
+        if ($isIp -and $parsedAddr.IsIPv4MappedToIPv6) {
+            $parsedAddr = $parsedAddr.MapToIPv4()
+        }
+        $family     = if ($isIp) { $parsedAddr.AddressFamily } else { [System.Net.Sockets.AddressFamily]::InterNetwork }
+        $connectDst = if ($isIp) { $parsedAddr } else { $Address }
+
         $tcpEntries = [System.Collections.Generic.List[hashtable]]::new($Ports.Count)
         $stopwatch  = [System.Diagnostics.Stopwatch]::StartNew()
         try {
             foreach ($port in $Ports) {
-                $client = [System.Net.Sockets.TcpClient]::new()
+                $client = [System.Net.Sockets.TcpClient]::new($family)
                 try {
-                    $ar = $client.BeginConnect($Address, $port, $null, $null)
+                    $ar = $client.BeginConnect($connectDst, $port, $null, $null)
                     $tcpEntries.Add(@{
                         Port   = $port
                         Client = $client
@@ -144,7 +162,14 @@ function discover {
                 try {
                     if ($done.Client.Connected) {
                         $done.Client.EndConnect($done.AR)
-                        return "TCP/$($done.Port)"
+                        $remoteIp = $null
+                        if ($done.Client.Client.RemoteEndPoint -is [System.Net.IPEndPoint]) {
+                            $remoteIp = $done.Client.Client.RemoteEndPoint.Address.ToString()
+                        }
+                        return [pscustomobject]@{
+                            Method     = "TCP/$($done.Port)"
+                            ResolvedIP = $remoteIp
+                        }
                     }
                 }
                 catch [System.Net.Sockets.SocketException] {
@@ -164,7 +189,10 @@ function discover {
             }
         }
 
-        return "None"
+        return [pscustomobject]@{
+            Method     = "None"
+            ResolvedIP = $null
+        }
     }
 
     function Set-DtoProtocol {
@@ -193,13 +221,21 @@ function discover {
                 ([uint64]$b[0] -shl 24) -bor
                 ([uint64]$b[1] -shl 16) -bor
                 ([uint64]$b[2] -shl 8) -bor
-                [uint64]$b[3]
+                ([uint64]$b[3])
             )
         }
         return [uint64]::MaxValue
     }
 
-    $cleanTargets = @($targets | ForEach-Object { if ($null -ne $_) { $_.Trim() } } | Where-Object { $_ })
+    $seenTargets  = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $cleanTargets = [System.Collections.Generic.List[string]]::new()
+    foreach ($raw in $targets) {
+        if ($null -eq $raw) { continue }
+        $trimmed = $raw.Trim()
+        if ($trimmed -and $seenTargets.Add($trimmed)) {
+            $cleanTargets.Add($trimmed)
+        }
+    }
     if ($cleanTargets.Count -eq 0) {
         Write-Host "`n[*] Conclusion: Tidak ada target valid yang diberikan untuk pemindaian." @Cha
         return
@@ -213,15 +249,59 @@ function discover {
         ForEach-Object { [void]$localIPs.Add($_.Address.ToString()) }
 
     $hostResults          = [System.Collections.ArrayList]::new()
+    $dtoMeta              = [System.Collections.Generic.List[hashtable]]::new()
     $addedHosts           = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     $reachableTargets     = [System.Collections.Concurrent.ConcurrentDictionary[string, string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $resolvedIpMap        = [hashtable]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $validNonLocalTargets = [System.Collections.Generic.List[string]]::new()
     $showMac              = $false
     $runClassification    = $false
     $askedInternalOptions = $false
+    $shownLocalEndpoints  = $false
 
     foreach ($target in $cleanTargets) {
+        if ($target -in @('localhost', '127.0.0.1', '::1')) {
+            if (-not $shownLocalEndpoints) {
+                $localEndpoints = @(Get-LocalEndpointInfo | Sort-Object -Property IsPrimary -Descending)
+
+                if ($localEndpoints.Count -eq 0) {
+                    Write-Host " [*] No active local network interfaces found." @Cha
+                }
+                else {
+                    Write-Host "`nLocal Endpoints ($target):" @Net
+                    foreach ($ep in $localEndpoints) {
+                        $tag = if ($ep.IsPrimary) { " [Primary Route]" } else { "" }
+                        Write-Host "`n Interface : $($ep.Interface)$tag" @Inc
+                        Write-Host " Type      : $($ep.Type)"
+                        Write-Host " IPv4      : $($ep.IPv4)"
+                        if ($ep.IPv6 -ne 'N/A') {
+                            Write-Host " IPv6      : $($ep.IPv6)"
+                        }
+                        Write-Host " Gateway   : $($ep.Gateway)"
+                        Write-Host " DNS       : $($ep.DNS)"
+                        Write-Host " MAC       : $($ep.MACAddress)"
+                        if ($ep.SpeedMbps) {
+                            Write-Host " Speed     : $($ep.SpeedMbps) Mbps"
+                        }
+                    }
+
+                    $primary = $localEndpoints | Where-Object { $_.IsPrimary } | Select-Object -First 1
+                    $localConclusion = if ($primary) {
+                        "Ditemukan $($localEndpoints.Count) interface aktif; jalur utama (default route) menggunakan $($primary.Interface) dengan IP $($primary.IPv4) dan gateway $($primary.Gateway)."
+                    }
+                    else {
+                        "Ditemukan $($localEndpoints.Count) interface aktif, tetapi tidak terdeteksi rute default menuju jaringan luar (mode offline/terisolasi)."
+                    }
+                    Write-Host "`n[*] Conclusion: $localConclusion" @Cha
+                }
+                $shownLocalEndpoints = $true
+            }
+            continue
+        }
+
         if ($target -match "/") {
-            $ipRange    = @(internetProtocolRange -Subnet $target)
+            $ipRange = @(internetProtocolRange -Subnet $target)
+            $validNonLocalTargets.Add($target)
             $pendingIps = @($ipRange | Where-Object { -not $reachableTargets.ContainsKey($_) })
 
             if ($pendingIps.Count -gt 0) {
@@ -362,7 +442,8 @@ function discover {
             if ($isInternalSubnet -and -not $askedInternalOptions) {
                 $hasReachable = $false
                 foreach ($ip in $ipRange) {
-                    if ($reachableTargets.ContainsKey($ip) -and $reachableTargets[$ip] -ne "None") {
+                    $probeResult = $null
+                    if ($reachableTargets.TryGetValue($ip, [ref]$probeResult) -and $probeResult -ne "None") {
                         $hasReachable = $true
                         break
                     }
@@ -375,15 +456,12 @@ function discover {
                 }
             }
 
-            $neighborTable = if ($isInternalSubnet -and ($showMac -or $runClassification)) {
-                Get-NeighborTable
-            }
-            else {
-                $null
-            }
-
             foreach ($ip in $ipRange) {
-                $detectedMethod = $reachableTargets[$ip]
+                $detectedMethod = $null
+                if (-not $reachableTargets.TryGetValue($ip, [ref]$detectedMethod)) {
+                    $detectedMethod = "None"
+                }
+
                 if ($detectedMethod -ne "None") {
                     $reachableCount++
                     if (-not $addedHosts.Add($ip)) { continue }
@@ -392,21 +470,12 @@ function discover {
                     $dto.IsReachable = $true
                     Set-DtoProtocol -Dto $dto -Method $detectedMethod
 
-                    if ($showMac -or $runClassification) {
-                        $macResult = if ($null -ne $neighborTable -and $neighborTable.ContainsKey($ip)) {
-                            $neighborTable[$ip]
-                        }
-                        else {
-                            $null
-                        }
-                        $dto.MACAddress = if ($macResult) { $macResult } else { "N/A" }
-                    }
-
-                    if ($runClassification) {
-                        $dto.InferClassification($localIPs.Contains($ip))
-                    }
-
                     [void]$hostResults.Add($dto)
+                    $dtoMeta.Add(@{
+                        Dto        = $dto
+                        LookupIp   = $ip
+                        IsInternal = $isInternalSubnet
+                    })
                 }
             }
 
@@ -419,17 +488,15 @@ function discover {
         else {
             if (-not (Test-IsValidTarget -Value $target)) {
                 Write-Host "$target is not reachable" @Cha
-                $reachableTargets[$target] = "None"
                 continue
             }
 
+            $validNonLocalTargets.Add($target)
             $resolvedIp = $null
-            $method = "None"
+            $method = $null
 
-            if ($reachableTargets.ContainsKey($target)) {
-                $method = $reachableTargets[$target]
-            }
-            else {
+            if (-not $reachableTargets.TryGetValue($target, [ref]$method)) {
+                $method = "None"
                 $pingSingle = $null
                 try {
                     $pingSingle = [System.Net.NetworkInformation.Ping]::new()
@@ -478,7 +545,11 @@ function discover {
                 if ($method -eq "None") {
                     Write-Host " [*] Layer ICMP possible blocked for $target." @Cha
                     Write-Host " [*] Attempting Layer 4 (TCP)..." @Inc
-                    $method = Test-TcpFallback -Address $target -Ports @(443, 80) -TimeoutMs 1000
+                    $tcpResult = Test-TcpFallback -Address $target -Ports @(443, 80) -TimeoutMs 1000
+                    $method = $tcpResult.Method
+                    if ($tcpResult.ResolvedIP) {
+                        $resolvedIp = $tcpResult.ResolvedIP
+                    }
                 }
 
                 $reachableTargets[$target] = $method
@@ -486,6 +557,7 @@ function discover {
 
             if ($method -ne "None") {
                 $lookupIp         = if ($resolvedIp) { $resolvedIp } else { $target }
+                $resolvedIpMap[$target] = $lookupIp
                 $isInternalSingle = Test-IsInternalAddress -Value $lookupIp
 
                 if ($isInternalSingle -and -not $askedInternalOptions) {
@@ -500,22 +572,12 @@ function discover {
                     $dto.IsReachable = $true
                     Set-DtoProtocol -Dto $dto -Method $method
 
-                    if ($showMac -or $runClassification) {
-                        $macResult = $null
-                        if ($isInternalSingle) {
-                            $neighborTable = Get-NeighborTable
-                            if ($neighborTable.ContainsKey($lookupIp)) {
-                                $macResult = $neighborTable[$lookupIp]
-                            }
-                        }
-                        $dto.MACAddress = if ($macResult) { $macResult } else { "N/A" }
-                    }
-
-                    if ($runClassification) {
-                        $dto.InferClassification($localIPs.Contains($lookupIp))
-                    }
-
                     [void]$hostResults.Add($dto)
+                    $dtoMeta.Add(@{
+                        Dto        = $dto
+                        LookupIp   = $lookupIp
+                        IsInternal = $isInternalSingle
+                    })
                 }
             }
             else {
@@ -524,19 +586,64 @@ function discover {
         }
     }
 
+    $nonLocalTargets = @($cleanTargets | Where-Object { $_ -notin @('localhost', '127.0.0.1', '::1') })
+    if ($nonLocalTargets.Count -eq 0) {
+        return
+    }
+
+    if ($validNonLocalTargets.Count -eq 0) {
+        Write-Host "`n[*] Conclusion: Tidak ada target valid yang dapat dipindai." @Cha
+        return
+    }
+
+    if (($showMac -or $runClassification) -and $dtoMeta.Count -gt 0) {
+        $hasInternalDto = $false
+        foreach ($item in $dtoMeta) {
+            if ($item.IsInternal) {
+                $hasInternalDto = $true
+                break
+            }
+        }
+
+        $neighborTable = if ($hasInternalDto) {
+            Get-NeighborTable
+        }
+        else {
+            $null
+        }
+
+        foreach ($item in $dtoMeta) {
+            $macResult = if ($item.IsInternal -and $null -ne $neighborTable -and $neighborTable.ContainsKey($item.LookupIp)) {
+                $neighborTable[$item.LookupIp]
+            }
+            else {
+                $null
+            }
+            $item.Dto.MACAddress = if ($macResult) { $macResult } else { "N/A" }
+
+            if ($runClassification) {
+                $item.Dto.InferClassification($localIPs.Contains($item.LookupIp))
+            }
+        }
+    }
+
     if ($VerbosePreference -ne 'SilentlyContinue') {
         Write-Host "`nReachable Hosts:" @Net
         foreach ($ip in ($reachableTargets.Keys | Sort-Object -Property { & $getIpSortKey $_ }, { $_ })) {
-            if ($reachableTargets[$ip] -ne "None") {
-                Write-Host " - $ip ($($reachableTargets[$ip]))"
+            $probeResult = $null
+            if ($reachableTargets.TryGetValue($ip, [ref]$probeResult) -and $probeResult -ne "None") {
+                Write-Host " - $ip ($probeResult)"
             }
         }
     }
 
     hostResultTable -Results $hostResults -ShowMac $showMac -ShowClassification $runClassification
 
-    $internalTargetList = @($cleanTargets | Where-Object { Test-IsInternalAddress -Value $_ })
-    $publicTargetList   = @($cleanTargets | Where-Object { -not (Test-IsInternalAddress -Value $_) })
+    $scopeTargets = @($validNonLocalTargets | ForEach-Object {
+        if ($resolvedIpMap.ContainsKey($_)) { $resolvedIpMap[$_] } else { $_ }
+    })
+    $internalTargetList = @($scopeTargets | Where-Object { Test-IsInternalAddress -Value $_ })
+    $publicTargetList   = @($scopeTargets | Where-Object { -not (Test-IsInternalAddress -Value $_) })
 
     $scopeSegmentText = if ($internalTargetList.Count -gt 0 -and $publicTargetList.Count -eq 0) {
         "internal"
@@ -549,7 +656,7 @@ function discover {
     }
 
     $summaryParams = @{
-        Targets           = $cleanTargets
+        Targets           = @($validNonLocalTargets)
         HostResults       = $hostResults
         TotalScannedCount = $reachableTargets.Count
         ScopeSegment      = $scopeSegmentText
