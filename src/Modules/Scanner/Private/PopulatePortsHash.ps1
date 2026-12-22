@@ -19,12 +19,13 @@ function populatePortsHash {
         while ($null -ne ($line = $reader.ReadLine())) {
             if ([string]::IsNullOrWhiteSpace($line)) { continue }
 
-            $parts = $line.Split('|')
+            $parts = $line.Split('|', 4)
             if ($parts.Count -lt 4) { continue }
+            if ($parts[1].Trim() -ne 'tcp') { continue }
 
             $port = 0
             if ([int]::TryParse($parts[0].Trim(), [ref]$port) -and $port -ge 1 -and $port -le 65535) {
-                $portsHashTable[$port] = "{0}|{1}" -f $parts[2].Trim(), $parts[3].Trim()
+                $portsHashTable[$port] = [string[]]@($parts[2].Trim(), $parts[3].Trim())
             }
             else {
                 Write-Debug "Failed to process line: $line"
