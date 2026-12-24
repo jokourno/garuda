@@ -27,13 +27,14 @@ function Get-PhoneOsintHints {
         $variants.Add("`"$safeLocal`"")
     }
 
-    if ($safeLocal -match '\A(0\d{3})(\d{4})(\d+)\z') {
-        $dashed = "$($Matches[1])-$($Matches[2])-$($Matches[3])"
-        $spaced = "$($Matches[1]) $($Matches[2]) $($Matches[3])"
-        $variants.Add("`"$dashed`"")
-        $variants.Add("`"$spaced`"")
+    if ($safeLocal -match '\A(0(?:21|22|24|31|61))(\d{6,8})\z') {
+        $variants.Add("`"$($Matches[1])-$($Matches[2])`"")
     }
-    elseif ($safeLocal -match '\A(0\d{2,3})(\d{6,8})\z') {
+    elseif ($safeLocal -match '\A(08\d{2})(\d{4})(\d+)\z') {
+        $variants.Add("`"$($Matches[1])-$($Matches[2])-$($Matches[3])`"")
+        $variants.Add("`"$($Matches[1]) $($Matches[2]) $($Matches[3])`"")
+    }
+    elseif ($safeLocal -match '\A(0[2-79]\d{2})(\d{5,8})\z') {
         $variants.Add("`"$($Matches[1])-$($Matches[2])`"")
     }
 
