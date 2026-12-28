@@ -50,6 +50,9 @@ function Get-ScannerSummary {
     $scanScopeText = if ($QuickScan) {
         "pada daftar port utama (Quick Scan)"
     }
+    elseif ($hasSpecificPorts -and $HasRange) {
+        "pada rentang port $PMin-$PMax serta $($SpecificPorts.Count) port spesifik ($($SpecificPorts -join ', '))"
+    }
     elseif ($hasSpecificPorts) {
         "pada $($SpecificPorts.Count) port spesifik ($($SpecificPorts -join ', '))"
     }
