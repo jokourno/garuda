@@ -4,7 +4,10 @@ function helpSupport {
 =======================================
            GARUDA HELP MENU
 =======================================
-Usage: garuda -help
+Usage: 
+garuda -targets <target> <-discover | -quickScan | -fullScan> [options]
+garuda -tracer <entity>
+garuda -help
 
 [ 1. DISCOVER (Host Discovery) ]
    ├── Local endpoints (interfaces, IP, gateway, DNS, MAC):
@@ -28,13 +31,13 @@ Usage: garuda -help
    └── Combined (range + specific ports):
        garuda -targets "example.com" -fullScan -pMin 1000 -pMax 2000 -ports "80", "443"
 
-[ 3. TRACER (Single-Target OSINT / IOC Lookup) ]
+[ 3. TRACER (OSINT / IOC Lookup) ]
    ├── Trace Email:
    │   garuda -tracer "user@example.com"
-   ├── Trace Hash (MD5 / SHA1 / SHA256):
+   ├── Trace Hash (MD5 / SHA-1 / SHA-256 / SHA-512):
    │   garuda -tracer "44d88612fea8a8f36de82e1278abb02f"
    ├── Trace IP Address:
-   │   garuda -tracer "76.80.39.76"
+   │   garuda -tracer "45.33.32.156"
    ├── Trace Phone Number:
    │   garuda -tracer "+6281234567890"
    └── Trace URL:

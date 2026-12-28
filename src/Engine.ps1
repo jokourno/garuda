@@ -42,8 +42,8 @@ function fullScanEngine {
     [CmdletBinding()]
     param(
         [string[]]$targets,
-        [int]$pMin,
-        [int]$pMax,
+        [int]$pMin = 1,
+        [int]$pMax = 65535,
         [string[]]$ports
     )
 
