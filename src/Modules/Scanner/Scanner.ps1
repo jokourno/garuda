@@ -74,15 +74,40 @@ function scanner {
         $portsHashTable = updatePortDatabase
 
         $hasSpecificPortInput = (@($ports | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })).Count -gt 0
+        $hasRange             = ($hasPMin -or $hasPMax)
         $portScanParams = @{
             QuickScan = $quickScan
             Ports     = $ports
             PMin      = $pMin
             PMax      = $pMax
+            HasRange  = $hasRange
         }
-        $portsToScan   = @(portToScan @portScanParams)
-        $totalPorts    = $portsToScan.Count
-        $specificPorts = if (-not $quickScan -and $hasSpecificPortInput) { $portsToScan } else { [int[]]@() }
+        $portsToScan = @(portToScan @portScanParams)
+        $totalPorts  = $portsToScan.Count
+
+        $specificPorts = [int[]]@()
+        if (-not $quickScan -and $hasSpecificPortInput) {
+            if (-not $hasRange) {
+                $specificPorts = $portsToScan
+            }
+            else {
+                $specificPortSet = [System.Collections.Generic.HashSet[int]]::new()
+                foreach ($entry in $ports) {
+                    if ([string]::IsNullOrWhiteSpace($entry)) { continue }
+                    foreach ($token in ($entry -split ',')) {
+                        $trimmed = $token.Trim()
+                        $parsedPort = 0
+                        if ([int]::TryParse($trimmed, [ref]$parsedPort) -and $parsedPort -ge 1 -and $parsedPort -le 65535) {
+                            [void]$specificPortSet.Add($parsedPort)
+                        }
+                    }
+                }
+                $specArr = [int[]]::new($specificPortSet.Count)
+                $specificPortSet.CopyTo($specArr)
+                [System.Array]::Sort($specArr)
+                $specificPorts = $specArr
+            }
+        }
 
         $result            = [System.Collections.Concurrent.ConcurrentDictionary[string, object]]::new([System.StringComparer]::OrdinalIgnoreCase)
         $resolvedTargetMap = [hashtable]::new([System.StringComparer]::OrdinalIgnoreCase)
