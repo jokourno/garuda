@@ -1,18 +1,17 @@
-#GLOBAL THEMES
-$Pen = @{ ForegroundColor = 'Red' }
-# Critical, Error, & Destructive Actions (eg: Force Cleanup/Crash Session)
+# Centralized theme palette (dot-source this file into the desired scope)
+$Theme = @{
+    Error   = @{ ForegroundColor = 'Red' }        # Critical, Error, & Destructive Actions
+    Info    = @{ ForegroundColor = 'Cyan' }       # General Information & Process Headers
+    Special = @{ ForegroundColor = 'Magenta' }    # Special Status, Background Process, or Sub-system
+    Success = @{ ForegroundColor = 'Green' }      # Success & Normal / Safe Status
+    Warning = @{ ForegroundColor = 'DarkYellow' } # Warning, Caution, & Waiting States
+    Detail  = @{ ForegroundColor = 'Gray' }       # Technical Details & Secondary Text
+}
 
-$Net = @{ ForegroundColor = 'Blue' }
-# General Information & Early Step Markers/Process Headers
-
-$Inc = @{ ForegroundColor = 'Magenta' }
-# Special Status, Background Process, or Hidden Sub-system
-
-$App = @{ ForegroundColor = 'Green' }
-# Success (Success) & Normal Status / Safe Running
-
-$Cha = @{ ForegroundColor = 'DarkYellow' }  
-# Warning (Warning) & Precautionary Conditions / Waiting (Caution)
-
-$Dim = @{ ForegroundColor = 'DarkGray' }
-# Technical Details, Minor Instructions, & Background Text (Not dominating the visuals)
+# Backward-compatible aliases for existing callers
+$Pen = $Theme.Error
+$Net = $Theme.Info
+$Inc = $Theme.Special
+$App = $Theme.Success
+$Cha = $Theme.Warning
+$Dim = $Theme.Detail
