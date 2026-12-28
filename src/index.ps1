@@ -1,19 +1,38 @@
 [CmdletBinding()]
 param(
-	# Mandatory Parameter
-	[string[]]$targets,
+    [Parameter(Mandatory, ParameterSetName = 'Discover', Position = 0, ValueFromPipeline)]
+    [Parameter(Mandatory, ParameterSetName = 'QuickScan', Position = 0, ValueFromPipeline)]
+    [Parameter(Mandatory, ParameterSetName = 'FullScan', Position = 0, ValueFromPipeline)]
+    [Parameter(Mandatory, ParameterSetName = 'Tracer', Position = 0, ValueFromPipeline)]
+    [ValidateNotNullOrEmpty()]
+    [string[]]$targets,
 
-	# Operation Mode
-	[switch]$help,
-	[switch]$discover,
-	[switch]$quickScan,
-	[switch]$fullScan,
-        [switch]$tracer,
+    [Parameter(ParameterSetName = 'Help')]
+    [switch]$help,
 
-	# Port Configuration
-	[int]$pMin = 1,
-	[int]$pMax = 65535,
-	[string[]]$ports
+    [Parameter(Mandatory, ParameterSetName = 'Discover')]
+    [switch]$discover,
+
+    [Parameter(Mandatory, ParameterSetName = 'QuickScan')]
+    [switch]$quickScan,
+
+    [Parameter(Mandatory, ParameterSetName = 'FullScan')]
+    [switch]$fullScan,
+
+    [Parameter(Mandatory, ParameterSetName = 'Tracer')]
+    [switch]$tracer,
+
+    [Parameter(ParameterSetName = 'FullScan')]
+    [ValidateRange(1, 65535)]
+    [int]$pMin = 1,
+
+    [Parameter(ParameterSetName = 'FullScan')]
+    [ValidateRange(1, 65535)]
+    [int]$pMax = 65535,
+
+    [Parameter(ParameterSetName = 'FullScan')]
+    [ValidateNotNullOrEmpty()]
+    [string[]]$ports
 )
 
 . "$([System.IO.Path]::Combine($PSScriptRoot, 'Runtime', 'Themes.ps1'))"
