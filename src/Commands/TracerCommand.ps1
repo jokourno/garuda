@@ -60,6 +60,7 @@ function tracerCommand {
                 Write-Host "Phone (e.g., +628123456789, 08123456789)." @Cha
                 Write-Host "URL (e.g., https://example.com)." @Cha
                 Write-Host "Hash  (MD5, SHA-1, SHA-256, SHA-512)." @Cha
+                Write-Host "IP    (e.g., 45.33.32.156)." @Cha
             }
         }
     }

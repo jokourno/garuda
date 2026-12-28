@@ -11,7 +11,10 @@ function portToScan {
         [int]$PMin = 1,
 
         [Parameter(Mandatory = $false)]
-        [int]$PMax = 65535
+        [int]$PMax = 65535,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$HasRange
     )
 
     $hasSpecificPortInput = (@($Ports | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })).Count -gt 0
@@ -40,7 +43,8 @@ function portToScan {
         }
         return [int[]]@()
     }
-    elseif ($hasSpecificPortInput) {
+
+    if ($hasSpecificPortInput -and -not $HasRange) {
         $validPorts = [System.Collections.Generic.HashSet[int]]::new()
         foreach ($entry in $Ports) {
             if ([string]::IsNullOrWhiteSpace($entry)) { continue }
@@ -59,7 +63,8 @@ function portToScan {
         }
         return [int[]]@($validPorts | Sort-Object)
     }
-    else {
+
+    if (-not $hasSpecificPortInput) {
         if ($PMin -ge 1 -and $PMax -le 65535 -and $PMin -le $PMax) {
             return [int[]]($PMin..$PMax)
         }
@@ -68,4 +73,37 @@ function portToScan {
             return [int[]]@()
         }
     }
+
+    # Combined mode: -pMin/-pMax + -ports (deduplicated and sorted)
+    $combinedPorts = [System.Collections.Generic.HashSet[int]]::new()
+
+    if ($PMin -ge 1 -and $PMax -le 65535 -and $PMin -le $PMax) {
+        for ($p = $PMin; $p -le $PMax; $p++) {
+            [void]$combinedPorts.Add($p)
+        }
+    }
+    else {
+        Write-Warning "[Garuda] Invalid port range ($PMin-$PMax). Valid range is 1-65535 and PMin must be <= PMax."
+    }
+
+    foreach ($entry in $Ports) {
+        if ([string]::IsNullOrWhiteSpace($entry)) { continue }
+        foreach ($token in ($entry -split ',')) {
+            $trimmed = $token.Trim()
+            if ([string]::IsNullOrWhiteSpace($trimmed)) { continue }
+
+            $parsedPort = 0
+            if ([int]::TryParse($trimmed, [ref]$parsedPort) -and $parsedPort -ge 1 -and $parsedPort -le 65535) {
+                [void]$combinedPorts.Add($parsedPort)
+            }
+            else {
+                Write-Warning "[Garuda] Ignoring invalid port: '$trimmed' (valid range: 1-65535)."
+            }
+        }
+    }
+
+    $sortedPorts = [int[]]::new($combinedPorts.Count)
+    $combinedPorts.CopyTo($sortedPorts)
+    [System.Array]::Sort($sortedPorts)
+    return $sortedPorts
 }

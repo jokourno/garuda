@@ -706,8 +706,8 @@ public sealed class GarudaBoundedCapture {
         $triggerLifecycleFn = $engine.GetValue('__triggerLifecycle')
         $engine.Execute('delete this.__nativeCapture; delete this.__setCurrentScript; delete this.__triggerLifecycle;') | Out-Null
 
-        if ($null -eq $setCurrentScriptFn -or $setCurrentScriptFn.IsUndefined() -or
-            $null -eq $triggerLifecycleFn -or $triggerLifecycleFn.IsUndefined()) {
+        if ($null -eq $setCurrentScriptFn -or [Jint.JsValueExtensions]::IsUndefined($setCurrentScriptFn) -or
+            $null -eq $triggerLifecycleFn -or [Jint.JsValueExtensions]::IsUndefined($triggerLifecycleFn)) {
             $cts.Dispose()
             Write-Host "[!] Security Warning: Failed to bind internal Jint hooks." @PenStyle
             return $null
@@ -715,6 +715,7 @@ public sealed class GarudaBoundedCapture {
     }
     catch {
         $errors.Add("Shim error: $($_.Exception.Message)")
+        Write-Host "[!] Security Warning: Jint shim error: $($_.Exception.Message)" @PenStyle
         $cts.Dispose()
         return $null
     }

@@ -42,12 +42,19 @@ function fullScanEngine {
     [CmdletBinding()]
     param(
         [string[]]$targets,
-        [int]$pMin = 1,
-        [int]$pMax = 65535,
+        [int]$pMin,
+        [int]$pMax,
         [string[]]$ports
     )
 
-    fullScanCommand -targets $targets -pMin $pMin -pMax $pMax -ports $ports
+    $commandParams = @{}
+    foreach ($key in @('targets', 'pMin', 'pMax', 'ports')) {
+        if ($PSBoundParameters.ContainsKey($key)) {
+            $commandParams[$key] = $PSBoundParameters[$key]
+        }
+    }
+
+    fullScanCommand @commandParams
 }
 
 function tracerEngine {
