@@ -6,7 +6,7 @@
 @{
     RootModule        = 'garuda.psm1'
 
-    ModuleVersion     = '1.1.0'
+    ModuleVersion     = '1.1'
     GUID              = 'd29a73fd-5765-41f7-85b5-293592103012'
     Author            = 'Joko Purnomo'
     Copyright         = '(c) 2026 Joko Purnomo. All rights reserved.'
