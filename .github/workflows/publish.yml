@@ -40,10 +40,12 @@ jobs:
           Get-Command -Module garuda
 
   publish:
-    name: Publish to PowerShell Gallery
+    name: Publish to PowerShell Gallery & GitHub Release
     needs: test
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository
@@ -54,9 +56,19 @@ jobs:
       - name: Verify Commit Belongs to main or staging
         shell: pwsh
         run: |
-          git fetch origin main staging --depth=1
-          $branches = git branch -r --contains $env:GITHUB_SHA
-          if (-not ($branches -match 'origin/(main|staging)')) {
+          $allowed = $false
+          foreach ($branch in @('main', 'staging')) {
+            git show-ref --verify --quiet "refs/remotes/origin/$branch"
+            if ($LASTEXITCODE -eq 0) {
+              git merge-base --is-ancestor $env:GITHUB_SHA "origin/$branch"
+              if ($LASTEXITCODE -eq 0) {
+                Write-Host "OK: Commit termasuk dalam branch origin/$branch."
+                $allowed = $true
+                break
+              }
+            }
+          }
+          if (-not $allowed) {
             throw "Rilis ditolak! Tag versi hanya boleh dibuat dari commit yang sudah berada di branch 'main' atau 'staging'."
           }
 
@@ -66,6 +78,7 @@ jobs:
           $stagingDir = Join-Path $env:RUNNER_TEMP "garuda"
           New-Item -Path $stagingDir -ItemType Directory -Force | Out-Null
 
+          # Tambahkan folder lain (mis. 'bin' atau 'tools') jika dibutuhkan modul saat runtime
           $itemsToCopy = @('garuda.psd1', 'garuda.psm1', 'src', 'LICENSE', 'README.md')
           foreach ($item in $itemsToCopy) {
             if (Test-Path $item) {
@@ -73,12 +86,15 @@ jobs:
             }
           }
 
+          Write-Host "Isi staging directory:"
+          Get-ChildItem -Path $stagingDir -Recurse | Select-Object FullName
+
       - name: Verify Tag Matches Manifest Version
         shell: pwsh
         run: |
           $stagingDir = Join-Path $env:RUNNER_TEMP "garuda"
           $tagVersion = $env:GITHUB_REF_NAME -replace '^v', ''
-          $manifest = Test-ModuleManifest -Path (Join-Path $stagingDir "garuda.psd1")
+          $manifest = Test-ModuleManifest -Path (Join-Path $stagingDir "garuda.psd1") -ErrorAction Stop
           if ($manifest.Version.ToString() -ne $tagVersion) {
             throw "Versi Git tag ($tagVersion) tidak sama dengan ModuleVersion di garuda.psd1 ($($manifest.Version))!"
           }
@@ -88,6 +104,20 @@ jobs:
         env:
           PSGALLERY_KEY: ${{ secrets.PSGALLERY_API_KEY }}
         run: |
+          if ([string]::IsNullOrWhiteSpace($env:PSGALLERY_KEY)) {
+            throw "Secret PSGALLERY_API_KEY kosong atau belum diset di repository!"
+          }
           $ProgressPreference = 'SilentlyContinue'
           $stagingDir = Join-Path $env:RUNNER_TEMP "garuda"
-          Publish-Module -Path $stagingDir -NuGetApiKey $env:PSGALLERY_KEY -Verbose
+          Publish-Module -Path $stagingDir -NuGetApiKey $env:PSGALLERY_KEY -ErrorAction Stop -Verbose
+
+      - name: Create GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          gh release create $tag `
+            --title "$tag" `
+            --generate-notes `
+            --verify-tag
